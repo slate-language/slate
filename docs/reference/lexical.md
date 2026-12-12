@@ -132,7 +132,7 @@ may still call something `end` — and so are `class`, `data` and `type`.
 An identifier is a letter or `_` followed by letters, digits and `_`. Names are case-sensitive.
 
 **The type words are not keywords.** `null`, `boolean`, `integer`, `real`, `number`, `string`,
-`array`, `object`, `function`, `date`, `time`, `zone` and the rest of the twenty-one listed in
+`array`, `object`, `function`, `date`, `time`, `zone` and the rest of the twenty-five listed in
 [Patterns](patterns.md) are ordinary names in expression position — `val int = 3` and `val date = readIt()` both work — and are read as type tests only in
 [pattern position](patterns.md).
 
@@ -258,6 +258,8 @@ expression written as a literal doubles its backslashes: `regex("\\d+")`.
 
 ## What a program never writes
 
-There is no `undefined`, no `NaN` that spreads, and no `Invalid Date`. Each of those is a value that
+There is no stored `undefined`, no `NaN` that spreads, and no `Invalid Date`. (`undefined` is a
+keyword, but only to ask about absence — `x == undefined` is `x == null` — and slate refuses to
+store it anywhere; see [Values](values.md).) Each of those is a value that
 travels through a program silently changing what everything downstream computes, and slate has none
 of them: the equivalent situation is either a `null` the program can test or a fault it can catch.
