@@ -22,19 +22,19 @@
 
 /* A C function a program calls as `host_add(a, b)`: each argument arrives as a handle, and the answer
  * goes back as a handle slate takes over -- `0` would be `null`. */
-static slate_value host_add(slate_vm *vm, slate_value *argv, uint64_t argc, uint8_t *user) {
+static slate_value host_add(slate_vm *vm, slate_value *argv, size_t argc, uint8_t *user) {
     (void)user;
 
     int64_t sum = 0;
 
-    for (uint64_t i = 0; i < argc; i++)
+    for (size_t i = 0; i < argc; i++)
         sum += slate_to_int(vm, argv[i]);
 
     return slate_int(vm, sum);
 }
 
 /* Every line a program prints, without its newline; `user` is what `slate_on_output` was handed. */
-static void heard(uint8_t *bytes, uint64_t len, uint8_t *user) {
+static void heard(uint8_t *bytes, size_t len, uint8_t *user) {
     printf("%s%.*s\n", (const char *)user, (int)len, (const char *)bytes);
 }
 

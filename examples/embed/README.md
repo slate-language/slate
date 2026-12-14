@@ -7,11 +7,11 @@ from `sysl build-c`; the C API is `dev/slatelang/slate/embed.sysl`, `embed_value
 
 ```c
 uint8_t * slate_version(void);
-slate_vm * slate_new(uint64_t heap_bytes);
+slate_vm * slate_new(size_t heap_bytes);
 void slate_free(slate_vm * h);
-int32_t slate_eval(slate_vm * h, uint8_t * text, uint64_t len, uint8_t * name, uint64_t name_len);
+int32_t slate_eval(slate_vm * h, uint8_t * text, size_t len, uint8_t * name, size_t name_len);
 uint8_t * slate_error(slate_vm * h);
-uint64_t slate_error_len(slate_vm * h);
+size_t slate_error_len(slate_vm * h);
 ```
 
 and, for values and calls:
@@ -23,11 +23,11 @@ slate_value slate_int(slate_vm * h, int64_t n);
 slate_value slate_real(slate_vm * h, double x);
 slate_value slate_bool(slate_vm * h, int32_t b);
 slate_value slate_null(slate_vm * h);
-slate_value slate_string(slate_vm * h, uint8_t * p, uint64_t len);
+slate_value slate_string(slate_vm * h, uint8_t * p, size_t len);
 slate_value slate_array(slate_vm * h);
 int32_t slate_push(slate_vm * h, slate_value array, slate_value v);
 slate_value slate_object(slate_vm * h);
-int32_t slate_set(slate_vm * h, slate_value object, uint8_t * key, uint64_t key_len, slate_value v);
+int32_t slate_set(slate_vm * h, slate_value object, uint8_t * key, size_t key_len, slate_value v);
 void slate_release(slate_vm * h, slate_value v);
 
 int32_t slate_kind(slate_vm * h, slate_value v);
@@ -35,29 +35,29 @@ int64_t slate_to_int(slate_vm * h, slate_value v);
 double slate_to_real(slate_vm * h, slate_value v);
 int32_t slate_to_bool(slate_vm * h, slate_value v);
 uint8_t * slate_string_ptr(slate_vm * h, slate_value v);
-uint64_t slate_string_len(slate_vm * h, slate_value v);
-uint64_t slate_len(slate_vm * h, slate_value array);
-slate_value slate_at(slate_vm * h, slate_value array, uint64_t i);
-slate_value slate_get(slate_vm * h, slate_value object, uint8_t * key, uint64_t key_len);
+size_t slate_string_len(slate_vm * h, slate_value v);
+size_t slate_len(slate_vm * h, slate_value array);
+slate_value slate_at(slate_vm * h, slate_value array, size_t i);
+slate_value slate_get(slate_vm * h, slate_value object, uint8_t * key, size_t key_len);
 uint8_t * slate_show(slate_vm * h, slate_value v);
-uint64_t slate_show_len(slate_vm * h);
+size_t slate_show_len(slate_vm * h);
 
-slate_value slate_global(slate_vm * h, uint8_t * name, uint64_t name_len);
-int32_t slate_call(slate_vm * h, slate_value f, slate_value * argv, uint64_t argc, slate_value * out);
+slate_value slate_global(slate_vm * h, uint8_t * name, size_t name_len);
+int32_t slate_call(slate_vm * h, slate_value f, slate_value * argv, size_t argc, slate_value * out);
 ```
 
 and, for the traffic going the other way — a C function programs call, and where they print:
 
 ```c
-int32_t slate_register(slate_vm * h, uint8_t * name, uint64_t name_len, slate_value (*f)(slate_vm *, slate_value *, uint64_t, uint8_t *), uint8_t * user);
-void slate_on_output(slate_vm * h, void (*f)(uint8_t *, uint64_t, uint8_t *), uint8_t * user);
+int32_t slate_register(slate_vm * h, uint8_t * name, size_t name_len, slate_value (*f)(slate_vm *, slate_value *, size_t, uint8_t *), uint8_t * user);
+void slate_on_output(slate_vm * h, void (*f)(uint8_t *, size_t, uint8_t *), uint8_t * user);
 ```
 
 The header spells the two callbacks as raw function-pointer types; named, they are
 
 ```c
-typedef slate_value (*slate_host_fn)(slate_vm *vm, slate_value *argv, uint64_t argc, uint8_t *user);
-typedef void (*slate_output_fn)(uint8_t *bytes, uint64_t len, uint8_t *user);
+typedef slate_value (*slate_host_fn)(slate_vm *vm, slate_value *argv, size_t argc, uint8_t *user);
+typedef void (*slate_output_fn)(uint8_t *bytes, size_t len, uint8_t *user);
 ```
 
 `slate_new` makes an interpreter with a heap of its own (`0` takes the size `slate` itself uses);

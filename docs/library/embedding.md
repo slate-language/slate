@@ -80,11 +80,11 @@ hello
 
 ```c
 uint8_t * slate_version(void);
-slate_vm * slate_new(uint64_t heap_bytes);
+slate_vm * slate_new(size_t heap_bytes);
 void slate_free(slate_vm * h);
-int32_t slate_eval(slate_vm * h, uint8_t * text, uint64_t len, uint8_t * name, uint64_t name_len);
+int32_t slate_eval(slate_vm * h, uint8_t * text, size_t len, uint8_t * name, size_t name_len);
 uint8_t * slate_error(slate_vm * h);
-uint64_t slate_error_len(slate_vm * h);
+size_t slate_error_len(slate_vm * h);
 ```
 
 - `slate_version` is what `slate --version` answers, NUL-terminated, good for the life of the process.
@@ -148,11 +148,11 @@ slate_value slate_int(slate_vm * h, int64_t n);
 slate_value slate_real(slate_vm * h, double x);
 slate_value slate_bool(slate_vm * h, int32_t b);
 slate_value slate_null(slate_vm * h);
-slate_value slate_string(slate_vm * h, uint8_t * p, uint64_t len);
+slate_value slate_string(slate_vm * h, uint8_t * p, size_t len);
 slate_value slate_array(slate_vm * h);
 int32_t slate_push(slate_vm * h, slate_value array, slate_value v);
 slate_value slate_object(slate_vm * h);
-int32_t slate_set(slate_vm * h, slate_value object, uint8_t * key, uint64_t key_len, slate_value v);
+int32_t slate_set(slate_vm * h, slate_value object, uint8_t * key, size_t key_len, slate_value v);
 void slate_release(slate_vm * h, slate_value v);
 ```
 
@@ -162,12 +162,12 @@ int64_t slate_to_int(slate_vm * h, slate_value v);
 double slate_to_real(slate_vm * h, slate_value v);
 int32_t slate_to_bool(slate_vm * h, slate_value v);
 uint8_t * slate_string_ptr(slate_vm * h, slate_value v);
-uint64_t slate_string_len(slate_vm * h, slate_value v);
-uint64_t slate_len(slate_vm * h, slate_value array);
-slate_value slate_at(slate_vm * h, slate_value array, uint64_t i);
-slate_value slate_get(slate_vm * h, slate_value object, uint8_t * key, uint64_t key_len);
+size_t slate_string_len(slate_vm * h, slate_value v);
+size_t slate_len(slate_vm * h, slate_value array);
+slate_value slate_at(slate_vm * h, slate_value array, size_t i);
+slate_value slate_get(slate_vm * h, slate_value object, uint8_t * key, size_t key_len);
 uint8_t * slate_show(slate_vm * h, slate_value v);
-uint64_t slate_show_len(slate_vm * h);
+size_t slate_show_len(slate_vm * h);
 ```
 
 - **Every handle is yours until `slate_release`**, including the new ones `slate_at`, `slate_get`,
@@ -206,8 +206,8 @@ uint64_t slate_show_len(slate_vm * h);
 ## Calling slate from C
 
 ```c
-slate_value slate_global(slate_vm * h, uint8_t * name, uint64_t name_len);
-int32_t slate_call(slate_vm * h, slate_value f, slate_value * argv, uint64_t argc, slate_value * out);
+slate_value slate_global(slate_vm * h, uint8_t * name, size_t name_len);
+int32_t slate_call(slate_vm * h, slate_value f, slate_value * argv, size_t argc, slate_value * out);
 ```
 
 `slate_global` answers a handle to what a top-level name of the session holds — something a
@@ -238,15 +238,15 @@ value the function returned and never a promise.
 ## Calling C from slate
 
 ```c
-int32_t slate_register(slate_vm * h, uint8_t * name, uint64_t name_len, slate_value (*f)(slate_vm *, slate_value *, uint64_t, uint8_t *), uint8_t * user);
-void slate_on_output(slate_vm * h, void (*f)(uint8_t *, uint64_t, uint8_t *), uint8_t * user);
+int32_t slate_register(slate_vm * h, uint8_t * name, size_t name_len, slate_value (*f)(slate_vm *, slate_value *, size_t, uint8_t *), uint8_t * user);
+void slate_on_output(slate_vm * h, void (*f)(uint8_t *, size_t, uint8_t *), uint8_t * user);
 ```
 
 The header spells the two callbacks as raw function-pointer types. Named, they are
 
 ```c
-typedef slate_value (*slate_host_fn)(slate_vm *vm, slate_value *argv, uint64_t argc, uint8_t *user);
-typedef void (*slate_output_fn)(uint8_t *bytes, uint64_t len, uint8_t *user);
+typedef slate_value (*slate_host_fn)(slate_vm *vm, slate_value *argv, size_t argc, uint8_t *user);
+typedef void (*slate_output_fn)(uint8_t *bytes, size_t len, uint8_t *user);
 ```
 
 `slate_register` binds `name` at the session's top level to a C function, so every later program on
@@ -254,10 +254,10 @@ that handle — and no other — can call it like any function. It answers `0`, 
 set where `name` is not a name a program could write, or `f` is null.
 
 ```c
-static slate_value host_add(slate_vm *vm, slate_value *argv, uint64_t argc, uint8_t *user) {
+static slate_value host_add(slate_vm *vm, slate_value *argv, size_t argc, uint8_t *user) {
     int64_t sum = 0;
 
-    for (uint64_t i = 0; i < argc; i++)
+    for (size_t i = 0; i < argc; i++)
         sum += slate_to_int(vm, argv[i]);
 
     return slate_int(vm, sum);
