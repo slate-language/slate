@@ -47,7 +47,7 @@ false
 
 `chars  split  join  contains  includes  indexOf  lastIndexOf  startsWith  endsWith`
 `trim  trimStart  trimEnd  upper  lower  toUpperCase  toLowerCase  normalize  casefold`
-`replace  replaceAll  repeat  padStart  padEnd  at`
+`replace  replaceAll  repeat  padStart  padEnd  at  slice`
 
 Every position is **in characters**, never in bytes.
 
@@ -78,6 +78,10 @@ Every position is **in characters**, never in bytes.
   which is what `xs.at(-1)` is for an array, and is why JavaScript grew `at` beside `s[i]`. It counts
   in characters like everything else, so `"a👋".at(-1)` is the wave and not half of it, and a
   position past either end is a **fault** rather than an absence.
+- **`slice(s, from, to?)` is an array's `slice` counted in characters** — `s[from..<to]` with room for
+  a negative position, which counts back from the end. `to` is exclusive and may be left off; both
+  ends CLAMP, so a position past the end asks for what is there, and ends that cross answer `""`
+  rather than a fault. The answer is a string.
 
 ```slate
 print("abc".at(-1), "a👋".at(-1))
@@ -87,6 +91,16 @@ print("straße".toUpperCase(), "ΟΔΟΣ".toLowerCase())
 ```output
 c 👋
 STRASSE οδος
+```
+
+```slate
+print("日本語".slice(1), "hello".slice(-3, -1), slice("a👋b", 1, 2))
+print("abc".slice(1, 100) == "abc"[1..], "abc".slice(2, 1) == "")
+```
+
+```output
+本語 ll 👋
+true true
 ```
 
 ```slate
@@ -110,7 +124,7 @@ a-b-c true
 
 As methods, a string answers: `chars split contains includes indexOf lastIndexOf startsWith
 endsWith trim trimStart trimEnd upper lower toUpperCase toLowerCase normalize casefold replace
-replaceAll repeat padStart padEnd at number integer real boolean string`.
+replaceAll repeat padStart padEnd at slice number integer real boolean string`.
 
 **A `for` walks a string's characters**, which is what every other name on a string counts in and is
 what JavaScript's `for...of` yields — so `chars(s)` is only wanted where the array itself is:
