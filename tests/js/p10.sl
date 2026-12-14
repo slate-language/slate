@@ -49,15 +49,33 @@ for s in ["12", " 12", "12 ", "", "+7", "-7", "0x10", "1e3", "inf", "nan", "1_00
 
     print(s, "->", v, if v == null then "" elif v is integer then "integer" else "real")
 
-// -- `integer` and `real` take a NUMBER, and say so --------------------------------------------------
+// -- `real` takes a NUMBER; `integer` takes a number or a string ------------------------------------
+//
+// A string is `number`'s reading of it and then the truncation, so both back ends must agree on the
+// texts `number` takes and on the `null` it answers for the rest.
 
 print(integer(-2.7), integer(2.7), integer(7))
 print(real(7), real(2.5))
 
-try
-    integer("7")
-catch e
-    print(e.message)
+for s in ["3", "3.5", "-2.9", "1e30", " 12", "12 ", "", "abc", "0x10", "-0", "1.5x",
+          "123456789012345678901234567890"]
+    print(s, "->", integer(s))
+
+print("42".integer(), ["1", "x", "2.5"].map(integer), integer("7") ?? 0)
+
+for s in ["inf", "-inf", "nan"]
+    try
+        integer(s)
+    catch e
+        print(e.message)
+
+opaque(v) = v
+
+for v in [true, null, [1]]
+    try
+        integer(opaque(v))
+    catch e
+        print(e.message)
 
 try
     real(true)

@@ -396,16 +396,21 @@ in pattern position and convert in expression position; the two never overlap.
 print(string(123) + "!")
 print(number("42"), number("nonsense"))
 print(integer(2.9), real(3), real(3) is real)
+print(integer("42"), integer("-2.9"), integer("nonsense"))
 ```
 
 ```output
 123!
 42 null
 2 3 true
+42 -2 null
 ```
 
 `number` answers `null` where the text is not a number, which is how a program checks input without
-raising. `integer` and `real` move between the two numeric kinds; the four roundings — `floor`,
+raising. `integer` and `real` move between the two numeric kinds, and `integer` drops the fraction
+toward zero. **`integer` reads a string too**: it is `number` of the text and then that rule, so
+`integer("3.5")` is `3` and text that is not a number answers `null` — which makes its answer for a
+string `integer | null`, and `integer(s) ?? 0` what a program writes. The four roundings — `floor`,
 `ceil`, `round`, `trunc` — leave an integer alone.
 
 `min` and `max` take as many arguments as they are given and answer an **integer when every one of
