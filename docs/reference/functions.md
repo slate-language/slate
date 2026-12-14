@@ -472,6 +472,10 @@ print(f({ n: 21 }), g({ n: 1 }))
 
 The pattern is any [pattern](patterns.md) that binds.
 
+A lambda with one destructured parameter still needs its parentheses — `([_, name]) -> name`, not
+`[_, name] -> name`, which is read as an array before the arrow is seen. Inside the pattern, `_` is a
+wildcard rather than the `_` shorthand for a lambda described above.
+
 ## Clauses
 
 A function may be defined by **clauses**: the same name written on consecutive lines, each with a
