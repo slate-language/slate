@@ -12,7 +12,7 @@ the_two_kinds_of_number_survive_the_round_trip_because_the_TEXT_says_which() =
     assertEq(toJSON(1.0), "1.0")
     assert(parseJSON("1").value is integer)
     assert(parseJSON("1.0").value is real)
-    assert(parseJSON("1.5e2").value is real)
+    assert(parseJSON("1.25e1").value is real)
 
     // `sh.sysl.json` reads an exponent the way SQL's `numeric` does, so a whole number written with
     // one is the integer it spells and a fractional one stays a real.
@@ -23,15 +23,25 @@ the_two_kinds_of_number_survive_the_round_trip_because_the_TEXT_says_which() =
     assert(parseJSON("1.50e1").value is real)
     assert(parseJSON("-2e2").value == -200)
 
-    // The rendering is the shortest text that reads back as the same number, and it gets a `.0`
-    // where neither a point nor an exponent was written -- `1` is an integer to a JSON reader.
+    // The rendering is the shortest digits that read back as the same number, written out in plain
+    // decimal with at least one digit after the point -- `1` is an integer to a JSON reader, and so
+    // is `1e15`. A decimal has one zero, so negative zero is written as zero.
     assertEq(toJSON(0.0), "0.0")
-    assertEq(toJSON(-0.0), "-0.0")
+    assertEq(toJSON(-0.0), "0.0")
     assertEq(toJSON(100.0), "100.0")
     assertEq(toJSON(0.0001), "0.0001")
-    assertEq(toJSON(1e-5), "1e-05")
-    assertEq(toJSON(1e15), "1e+15")
+    assertEq(toJSON(1e-5), "0.00001")
+    assertEq(toJSON(-1.5e-7), "-0.00000015")
+    assertEq(toJSON(1e15), "1000000000000000.0")
+    assertEq(toJSON(-1e21), "-1000000000000000000000.0")
+    assertEq(toJSON(123456.789), "123456.789")
     assertEq(toJSON(0.1 + 0.2), "0.30000000000000004")
+
+    // What was written reads back as the same real, whatever its size.
+    for x in [1e-7, 5e-324, 1e15, 1e30, 1.7976931348623157e308, -2.5]
+        val back = parseJSON(toJSON(x)).value
+        assert(back is real)
+        assertEq(back, x)
 
     // A NaN or an infinity is `null`: JSON's grammar has no spelling for either.
     assertEq(toJSON(1.0 / 0.0), "null")

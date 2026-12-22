@@ -84,7 +84,7 @@ a_document_keeps_its_wide_integers_and_its_reals_apart() =
     assert(back.id is integer)
     assertEq(back.items[1], pow(2, 64))
 
-    // `1e30` is a real and stays one, an exponent being what says so however large the number is.
+    // `1e30` is a real and stays one: `toJSON` writes it with its point, however large it is.
     assert(back.scale is real)
     assertEq(back.scale, 1e30)
 
