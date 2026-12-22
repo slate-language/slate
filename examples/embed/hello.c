@@ -34,7 +34,7 @@ static slate_value host_add(slate_vm *vm, slate_value *argv, size_t argc, uint8_
 }
 
 /* Every line a program prints, without its newline; `user` is what `slate_on_output` was handed. */
-static void heard(uint8_t *bytes, size_t len, uint8_t *user) {
+static void heard(const uint8_t *bytes, size_t len, uint8_t *user) {
     printf("%s%.*s\n", (const char *)user, (int)len, (const char *)bytes);
 }
 

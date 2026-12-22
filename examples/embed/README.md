@@ -34,7 +34,7 @@ int32_t slate_kind(slate_vm * h, slate_value v);
 int64_t slate_to_int(slate_vm * h, slate_value v);
 double slate_to_real(slate_vm * h, slate_value v);
 int32_t slate_to_bool(slate_vm * h, slate_value v);
-uint8_t * slate_string_ptr(slate_vm * h, slate_value v);
+const uint8_t * slate_string_ptr(slate_vm * h, slate_value v);
 size_t slate_string_len(slate_vm * h, slate_value v);
 size_t slate_len(slate_vm * h, slate_value array);
 slate_value slate_at(slate_vm * h, slate_value array, size_t i);
@@ -50,14 +50,14 @@ and, for the traffic going the other way — a C function programs call, and whe
 
 ```c
 int32_t slate_register(slate_vm * h, uint8_t * name, size_t name_len, slate_value (*f)(slate_vm *, slate_value *, size_t, uint8_t *), uint8_t * user);
-void slate_on_output(slate_vm * h, void (*f)(uint8_t *, size_t, uint8_t *), uint8_t * user);
+void slate_on_output(slate_vm * h, void (*f)(const uint8_t *, size_t, uint8_t *), uint8_t * user);
 ```
 
 The header spells the two callbacks as raw function-pointer types; named, they are
 
 ```c
 typedef slate_value (*slate_host_fn)(slate_vm *vm, slate_value *argv, size_t argc, uint8_t *user);
-typedef void (*slate_output_fn)(uint8_t *bytes, size_t len, uint8_t *user);
+typedef void (*slate_output_fn)(const uint8_t *bytes, size_t len, uint8_t *user);
 ```
 
 `slate_new` makes an interpreter with a heap of its own (`0` takes the size `slate` itself uses);
