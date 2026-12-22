@@ -374,40 +374,76 @@ js_runtime_net() -> string = raw"""
             return Array.isArray(forced) && forced.length > 0 ? forced.shift() : 0
         }
 
-        // node's TCP handle, the one thing that can ask about a port without waiting.
+        // Whether nothing else is listening on `127.0.0.1` at `port` -- the interpreter's
+        // `loopback_free`: libuv sets `SO_REUSEADDR`, so the bind beside this server's own wildcard
+        // succeeds and only a listener holding that exact address refuses it.
         //
-        // **`process.binding` and not a `net.Server`**, because a server given a host to bind looks
-        // the host up first, even an address, and answers a turn later -- by which time the program
-        // has read `localPort` and handed the port to a client. The handle binds and listens on the
-        // spot. A host without it is asked nothing, and every choice is kept as it was before.
-        const tcpWrap = (() => {
-            if (netHost === null) return null
+        // **Another thread asks, and this one waits for the answer.** A `net.Server` given a host
+        // says whether it got it a turn later, and `localPort` is read on the line after `listen`, so
+        // the turn has to be some other event loop's: a worker listens and closes while this thread
+        // sleeps in `Atomics.wait`. A host that refuses a worker (`node --permission` without
+        // `--allow-worker`) is asked nothing, and every choice is kept.
+        const loopbackFree = (port) => {
+            const worker = loopbackProber()
+
+            if (worker === null) return true
+
+            const cell = new Int32Array(new SharedArrayBuffer(4))
+
+            worker.postMessage({ port, cell })
+
+            // Handing on a port nobody has checked is the one thing not to do in silence.
+            if (Atomics.wait(cell, 0, 0, PROBE_WAIT) === "timed-out")
+                fault("cannot listen: the check of port " + port + " on 127.0.0.1 did not answer")
+
+            return Atomics.load(cell, 0) === 1
+        }
+
+        const PROBE_WAIT = 30000
+
+        // The worker's whole program. It is handed to node as text, so it names nothing out here. It
+        // answers 1 for a port it could listen on and 2 for one it could not.
+        const probeProgram = () => {
+            const net = require("node:net")
+            const { parentPort } = require("node:worker_threads")
+
+            parentPort.on("message", ({ port, cell }) => {
+                const answer = (said) => {
+                    Atomics.store(cell, 0, said)
+                    Atomics.notify(cell, 0)
+                }
+
+                const probe = net.createServer((conn) => conn.destroy())
+
+                probe.once("error", () => answer(2))
+
+                // `exclusive`, so that a `cluster` worker asks the kernel itself and not its primary.
+                probe.listen({ port, host: "127.0.0.1", exclusive: true }, () => {
+                    probe.close()
+                    answer(1)
+                })
+            })
+        }
+
+        // The one worker, started by the first `listen(0)` and kept for the rest. **`unref`'d**, so it
+        // never keeps a finished program alive.
+        let prober = null
+
+        const loopbackProber = () => {
+            if (prober !== null) return prober
 
             try {
-                const wrap = process.binding("tcp_wrap")
+                const { Worker } = $.host.require("node:worker_threads")
+                const worker = new Worker("(" + probeProgram + ")()", { eval: true, execArgv: [] })
 
-                return typeof wrap.TCP === "function" ? wrap : null
+                worker.unref()
+                worker.on("error", () => null)
+                prober = worker
             } catch (e) {
                 return null
             }
-        })()
 
-        // Whether nothing else is listening on `127.0.0.1` at `port` -- the interpreter's
-        // `loopback_free`, and for its reason **a bind AND a listen**: libuv sets `SO_REUSEADDR`, so
-        // the bind beside this server's own wildcard succeeds and only a listener holding that exact
-        // address refuses it, which on some kernels is not said until the listen.
-        const loopbackFree = (port) => {
-            if (tcpWrap === null) return true
-
-            const probe = new tcpWrap.TCP(tcpWrap.constants.SERVER)
-
-            probe.onconnection = () => null
-
-            const free = probe.bind("127.0.0.1", port) === 0 && probe.listen(1) === 0
-
-            probe.close()
-
-            return free
+            return prober
         }
 
         // `listen(socket, fn)` -- accept on a listening socket another program passed over a channel.
