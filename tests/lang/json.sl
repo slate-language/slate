@@ -12,7 +12,16 @@ the_two_kinds_of_number_survive_the_round_trip_because_the_TEXT_says_which() =
     assertEq(toJSON(1.0), "1.0")
     assert(parseJSON("1").value is integer)
     assert(parseJSON("1.0").value is real)
-    assert(parseJSON("1e2").value is real)
+    assert(parseJSON("1.5e2").value is real)
+
+    // `sh.sysl.json` reads an exponent the way SQL's `numeric` does, so a whole number written with
+    // one is the integer it spells and a fractional one stays a real.
+    assert(parseJSON("1e2").value is integer)
+    assert(parseJSON("1.5e-2").value is real)
+    assert(parseJSON("1.5e1").value == 15)
+    assert(parseJSON("1.5e1").value is integer)
+    assert(parseJSON("1.50e1").value is real)
+    assert(parseJSON("-2e2").value == -200)
 
     // The rendering is the shortest text that reads back as the same number, and it gets a `.0`
     // where neither a point nor an exponent was written -- `1` is an integer to a JSON reader.

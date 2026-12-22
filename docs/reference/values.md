@@ -217,8 +217,10 @@ true
 
 **A wide integer goes through JSON as its digits**, JSON's own grammar bounding a number at nothing.
 Reading them back grows the number again rather than rounding it to the nearest double, so a
-document carries what it was given; and an exponent is still a real however large it is, which is
-what keeps the two kinds apart across a round trip.
+document carries what it was given; and a real is still a real however large it is, which is what
+keeps the two kinds apart across a round trip. (JSON reads an exponent as SQL's `numeric` does, so
+`1e30` written by hand is the integer; `toJSON` writes a real with its point, and that reads back
+as a real.)
 
 ```slate
 val doc = { n: pow(10, 30), scale: 1e30 }
@@ -230,7 +232,7 @@ print(back.scale is real)
 ```
 
 ```output
-{"n":1000000000000000000000000000000,"scale":1e+30}
+{"n":1000000000000000000000000000000,"scale":1000000000000000000000000000000.0}
 true
 true
 ```
