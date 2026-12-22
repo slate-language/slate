@@ -12,7 +12,7 @@ import { mount } from lath              // the package's own `main`
 import { domHost } from lath/dom        // one of its other modules
 ```
 
-```
+```sh
 $ slate install github.com/slate-language/lath
 ```
 
@@ -63,12 +63,12 @@ caret rather than resolved twice.
 
 `slate deps` marks the ones a consumer would not get:
 
-```
+```text
   parsing 0.4.0 (github.com/sysl-lang/parsing)
   logger 0.1.0 (github.com/slate-language/logger) -- dev
 ```
 
-```
+```sh
 slate install --dev github.com/slate-language/logger
 ```
 
@@ -117,7 +117,7 @@ A project may write a `scripts` block, and `slate run <name>` runs one of them:
 }
 ```
 
-```
+```sh
 slate run              # every script, one per line
 slate run up           # the command line
 slate run greet ed     # the function, with ["ed"]
@@ -168,7 +168,7 @@ statement the restriction pass skips rather than a second kind of dependency.
 `slate run --watch` runs a program and starts it again whenever one of its sources changes — the
 development server that picks up an edit without being told:
 
-```
+```sh
 slate run --watch server.sl
 slate run --watch server.sl --port 3000
 slate run --watch --grace 500 server.sl
@@ -200,7 +200,7 @@ Recursive watching is macOS's for now; on another system `--watch` says so and r
 `slate dev` is `--watch` with a browser in the loop: a proxy in front of the server that rebuilds the
 client, restarts the server, and then tells every open page.
 
-```
+```sh
 slate dev server.sl
 slate dev server.sl --js client.slx=public/app.js --port 8080
 ```
@@ -208,7 +208,7 @@ slate dev server.sl --js client.slx=public/app.js --port 8080
 **The server is told its port as `PORT`**, and `slate dev` listens on the one you open in the browser
 — `--port`, or 3000. So a server written the way it is deployed works unchanged:
 
-```
+```slate
 val server = serve(integer(env("PORT") ?? "3000"), app)
 ```
 
@@ -243,7 +243,7 @@ system `slate dev` says so and runs nothing.
 
 `slate new --template <template> <directory>` writes a project to start from:
 
-```
+```sh
 $ slate new --template sluice shop
 made shop from the `sluice` template
 
@@ -307,7 +307,7 @@ check refuses is not bundled — and the bundle holds every file the program is 
 assets it imports, and the files of every package it uses, at the versions the project resolved them
 to. Nothing in it is fetched, looked up in a cache or read from a `package.sl` when it runs.
 
-```
+```sh
 $ slate bundle src/main.sl -o greet
 $ ./greet world
 Hello, world!
@@ -316,7 +316,7 @@ Hello, world!
 The file opens with `#!/usr/bin/env slate` and is made executable, so it is a command; with no `-o` it
 goes to standard output. It is text, and its head is readable:
 
-```
+```text
 #!/usr/bin/env slate
 #slate bundle 1
 file 100 src/main.sl
@@ -339,7 +339,7 @@ A bundle is what a Homebrew formula installs: it depends on `slate` and puts the
 manifest's `main` exactly as `slate bundle` does, takes the SHA-256 of those bytes, and writes both files
 beside the manifest — or under `-o <directory>`:
 
-```
+```sh
 $ slate brew
 wrote greet (sha256 3b2a…)
 wrote greet.rb

@@ -9,7 +9,7 @@ summary: What is written in slate today — an API server, a PostgreSQL client, 
 Six packages, all in the [slate-language](https://github.com/slate-language) organisation, all
 written in slate. Each is installed the same way:
 
-```
+```sh
 slate install github.com/slate-language/<name>
 ```
 
@@ -30,7 +30,7 @@ to a language release.
 
 ### sluice — an API server
 
-```
+```sh
 slate install github.com/slate-language/sluice
 ```
 
@@ -48,7 +48,7 @@ type NewNote = { title: string, text: string, pinned?: boolean }
 
 ### pg — PostgreSQL
 
-```
+```sh
 slate install github.com/slate-language/pg
 ```
 
@@ -63,7 +63,7 @@ import { connect } from pg
 
 ### logger — structured logging
 
-```
+```sh
 slate install github.com/slate-language/logger
 ```
 
@@ -79,7 +79,7 @@ import { info, warn, setLevel, setSink, json } from logger
 
 ### env — configuration from the environment
 
-```
+```sh
 slate install github.com/slate-language/env
 ```
 
@@ -109,7 +109,7 @@ val config = env(Config, { defaults: { PORT: "8080" }, file: ".env" }) match
 
 ### lath — a UI framework
 
-```
+```sh
 slate install github.com/slate-language/lath
 ```
 
@@ -129,7 +129,7 @@ The name is the strip a roof's slates are nailed to — the frame the pieces han
 
 ### mortar — components for lath
 
-```
+```sh
 slate install github.com/slate-language/mortar
 ```
 

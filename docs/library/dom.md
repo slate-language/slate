@@ -9,7 +9,7 @@ weight: 210
 [`external`](../reference/external.md), and it is installed the way anything else a program depends
 on is installed:
 
-```
+```sh
 $ slate install github.com/slate-language/dom
 ```
 
@@ -58,6 +58,6 @@ React's model *and* React's mechanism, written in slate over
 to markup beside [`slate:http`](http.md), so server-side rendering is a by-product rather than a
 project.
 
-```
+```sh
 $ slate install github.com/slate-language/lath
 ```

@@ -5,7 +5,7 @@ weight: 175
 
 # External
 
-```
+```slate
 external localStorage
 ```
 

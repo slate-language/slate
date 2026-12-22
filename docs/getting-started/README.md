@@ -12,7 +12,7 @@ Install it, write a program, run its tests, and compile the same program to Java
 
 **Homebrew, and the tap is a step of its own:**
 
-```
+```sh
 brew tap slate-language/tap
 brew install slate
 slate --version
@@ -25,7 +25,7 @@ version arrives**.
 **Homebrew asks you to trust a tap the first time it loads a formula from one.** If the install is
 refused with *"Refusing to load formula … from untrusted tap"*, the answer is one command:
 
-```
+```sh
 brew trust slate-language/tap
 ```
 
@@ -39,7 +39,7 @@ the fallback where brew is not wanted — it is `bin/slate` and nothing beside i
 being compiled into the executable. Anywhere else, build it from source, which is a clone and one
 command given [sysl](https://sysl.sh) installed:
 
-```
+```sh
 git clone https://github.com/slate-language/slate
 cd slate
 sysl build .
@@ -61,7 +61,7 @@ Hello, world!
 
 and run it:
 
-```
+```sh
 slate hello.sl
 ```
 
@@ -89,7 +89,7 @@ usage: greet <name>...
 
 With a `#!/usr/bin/env slate` on the first line and the execute bit set, that file *is* `greet`:
 
-```
+```sh
 $ chmod +x greet.sl
 $ ./greet.sl world slate
 Hello, world!
@@ -232,7 +232,7 @@ compiled
 
 Run every test in a file or a directory:
 
-```
+```sh
 slate test .
 ```
 
@@ -244,7 +244,7 @@ slate test .
 **`slate js` reads the same tree a second time and writes JavaScript**, so the program you just wrote
 runs under node, under quickjs, or in a browser:
 
-```
+```sh
 slate js hello.sl -o hello.js
 node hello.js
 ```
@@ -254,7 +254,7 @@ node hello.js
 
 The same suite runs on the other host with one flag:
 
-```
+```sh
 slate test --js .
 ```
 
@@ -265,7 +265,7 @@ what.
 
 ## Packages
 
-```
+```sh
 slate install github.com/slate-language/lath
 ```
 

@@ -18,14 +18,14 @@ the compiler really prints. Nothing here is a sketch.
 **slate is an interpreter and a JavaScript compiler reading the same tree**, so a program is written
 once and can be run either way:
 
-```
+```sh
 slate app.sl                    the interpreter, on libuv
 slate js app.sl -o app.js       the same program, as one JavaScript file
 ```
 
 and — this is the part that pays — a test suite is written once and run twice:
 
-```
+```sh
 slate test .                    every @test, under the interpreter
 slate test --js .               every @test, compiled to one program and run under node
 ```
@@ -126,7 +126,7 @@ print(save({ title: "Milk", pinnned: true }))
 
 The whole of what that program prints is
 
-```
+```text
 error: `pinnned` is not a field of { title: string, pinned?: boolean }, and an object
 literal written here may carry only the fields it names -- did you mean `pinned`?
 ```
