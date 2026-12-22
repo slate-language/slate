@@ -8,8 +8,7 @@ weight: 10
 **Built: the native back end.** `slate:actor` and the `actor` declaration are in the interpreter; the
 JavaScript half below is not, and a program that declares an actor is refused by `slate js` where it is
 written. [`docs/library/actor.md`](../library/actor.md) is the page a program is written against and
-carries the runnable programs; the blocks here stay untagged, this page being the argument rather than
-the surface.
+carries the reference's programs; this page is the argument rather than the surface.
 
 **An actor is a thread with a whole slate runtime on it**: its own machine, its own heap, its own
 event loop and its own collector. Nothing is shared. Two actors cannot see one object between them,
@@ -35,7 +34,7 @@ This is not JavaScript's arrangement and does not try to be. A browser worker is
 in a second file, reached by a string-keyed `postMessage` and `onmessage`; here a worker is a
 declaration in this file, its messages are named, and the answer comes back where it was asked for.
 
-```
+```slate
 import { spawn, send, ask } from slate:actor
 
 actor Counter
@@ -54,9 +53,15 @@ send(c.bump)
 print(await ask(c.total))       // 3
 ```
 
+```output
+3
+```
+
 Four workers, asked at once, gathered with the `all` every other promise is gathered with:
 
-```
+```slate
+import { spawn, ask } from slate:actor
+
 actor Squarer
     on square(self, n) = n * n
 
@@ -64,6 +69,10 @@ val workers = [spawn(Squarer), spawn(Squarer), spawn(Squarer), spawn(Squarer)]
 val answers = await all(workers.map((w, i) -> ask(w.square, i + 1)))
 
 print(answers)                  // [1, 4, 9, 16]
+```
+
+```output
+[1, 4, 9, 16]
 ```
 
 That is the whole surface. The rest of this page is what each word means.
@@ -75,7 +84,7 @@ that similarity is deliberate: state is `val` and `var` fields, a handler is wri
 definition syntax, and the generated constructor takes every field — so `spawn(Worker, 7)` is
 `Worker.new(7)` run on the new thread.
 
-```
+```slate
 actor Ledger
     var name
     var entries = []
@@ -112,7 +121,7 @@ the declaration form is the one that never has to say it.
 **`self` is taken by the receiver, so an actor's own handle is `me()`**, answered inside a handler and
 nowhere else. It is how an actor hands its address to somebody:
 
-```
+```slate
 actor Worker
     on start(self, boss)
         send(boss.enrol, me())
@@ -205,7 +214,7 @@ cannot be in an array, a field or a variable, so it cannot be in a message.
 names the field it found.** Not the message, not the type — the field, because a message ten fields
 deep is exactly where this happens.
 
-```
+```text
 a message may not carry a function: `handlers.onDone` is a function, and a
 function belongs to the heap it was made on
 ```

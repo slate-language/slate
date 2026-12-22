@@ -50,7 +50,7 @@ An arm's body may be an expression or an indented block, and the inline `then` f
 **A bare name in a pattern tests for a kind where it names one, and binds otherwise.** The kind words
 are:
 
-```
+```text
 null  boolean  integer  real  number  string  array  bytes  object  function
 ```
 

@@ -33,7 +33,7 @@ the piece of work that has to happen first, whichever of the two comes second.
 
 `dev/slatelang/slate/vm_state.sysl` holds `struct Vm`, `new_vm()` and `current()`.
 
-```
+```sysl
 val v = current()
 
 v.output.push(line)
@@ -43,7 +43,7 @@ v.output.push(line)
 times takes a pointer to that subsystem once, which is why converting the instruction loop changed one
 line and not a hundred and sixteen:
 
-```
+```sysl
 run_frames(u: *Unit, ...) -> Step
     val vm = machine()      // &current().machine
 ```
@@ -60,7 +60,7 @@ is a single declaration.
 
 **`new_vm(ceiling)`, `enter`, `leave`, `dispose_vm` — and that is the whole of the surface.**
 
-```
+```sysl
 var second = new_vm(4194304)
 val was = enter(&second)
 val said = out("print(6 * 7)")
@@ -106,7 +106,7 @@ process runs its program on.
 process and may be turned by one thread at a time, so a VM that is going to run on a thread of its
 own is built over a loop of its own:
 
-```
+```sysl
 val lp = libuv.new_loop().expect("a loop of this thread's own")
 var mine = new_vm(4194304, lp)
 val was = enter(&mine)

@@ -5,7 +5,7 @@ weight: 170
 
 # JavaScript
 
-```
+```sh
 $ slate js hello.sl -o hello.js
 ```
 

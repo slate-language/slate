@@ -55,7 +55,7 @@ One user, one working directory, one `ExecStart`. `KillSignal=SIGTERM` is system
 named here only so the drain above is not an accident of it; `ExecReload` is the one line that turns
 `systemctl reload` into the `SIGHUP` the cluster already knows what to do with.
 
-```
+```ini
 [Unit]
 Description=myapp
 After=network.target
@@ -84,7 +84,7 @@ slow request.
 
 A dedicated user owns nothing else on the box:
 
-```
+```sh
 sudo useradd --system --home /srv/myapp --shell /usr/sbin/nologin myapp
 sudo mkdir -p /srv/myapp
 sudo cp entry.sl /srv/myapp/
@@ -93,7 +93,7 @@ sudo chown -R myapp:myapp /srv/myapp
 
 ## Running it
 
-```
+```sh
 sudo cp myapp.service /etc/systemd/system/myapp.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now myapp
@@ -105,7 +105,7 @@ sudo systemctl enable --now myapp
 systemctl restart myapp` would take the whole thing down and back up, dropping every connection open at
 the moment it stopped accepting. Stopping the service outright is the drain:
 
-```
+```sh
 sudo systemctl stop myapp
 ```
 

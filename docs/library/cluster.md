@@ -200,7 +200,7 @@ running and `args` to the script it was handed.
 **A program whose statements never came from a file has no command line to copy**, and says so rather
 than starting something else:
 
-```
+```text
 slate:cluster does not know what to start — this program was not run from a command line,
 so name the worker command with `exec` and `args`
 ```

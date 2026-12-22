@@ -180,7 +180,7 @@ A method may name a top-level `val` **of the entry file**, and that stays an ord
 looked up when the method is **called**, not when the class is declared. In such a machine nothing is bound
 to it, so reaching it faults — and the fault says so, rather than only that the name is not defined:
 
-```
+```text
 `maxItems` is not defined -- the entry file's top level is not run inside an actor, and `maxItems`
 is bound there. Put it in a module the actor imports, or in the actor's own fields.
 ```

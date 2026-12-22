@@ -23,7 +23,7 @@ async a_missing_file_answers_rather_than_raising() =
     assert(!r.ok, "a file that is not there answers a result")
 ```
 
-```
+```sh
 $ slate test .
   ok    examples/testing.sl :: clamp_lifts_a_small_number_to_the_floor   0ms
   FAIL  examples/testing.sl :: widen_clamps_every_element   0ms
@@ -103,7 +103,7 @@ a_server_answers_what_it_is_asked() =
     assertEq(ask("/"), "hello")
 ```
 
-```
+```text
   ok    tests/api.sl :: a_route_is_matched_before_it_is_called   0ms
   skip  tests/api.sl :: a_server_answers_what_it_is_asked   this host has no listener
 
@@ -162,7 +162,7 @@ a_write_is_counted() =
 
 **One of each to a file, and a second is refused where it is written**, naming both:
 
-```
+```text
 error: a file has one `@setup` at most, and `first` is already it -- `second` would be the second
 ```
 
@@ -176,7 +176,7 @@ own, which costs nothing and reads better than a flag would.
 
 **A fault in `@setup` fails the test it was preparing, and the failure names the setup**:
 
-```
+```text
   FAIL  tests/store.sl :: a_write_is_counted   0ms
         `open_the_store` failed before this test ran
         error: the store would not open
@@ -215,7 +215,7 @@ passed fails on this alone: a test must close what it opens.
 
 **`--only <substring>` runs the tests whose name contains it**, and nothing else:
 
-```
+```sh
 $ slate test tests --only clamp
   ok    examples/testing.sl :: clamp_lifts_a_small_number_to_the_floor   0ms
 
@@ -226,7 +226,7 @@ The last line still counts what ran. **A filter that matches nothing is a failur
 success** — the usual cause is a misspelling, and a test step that is green having run nothing is the
 worst outcome available to it:
 
-```
+```sh
 $ slate test tests --only clmap
 
 0 passed
