@@ -337,6 +337,91 @@ Here a short sleep stands in for the `poll`.
 - **A program that `await`s at its own top level is still settled before `slate_eval` returns**, in
   either mode — the rule that gives an imported file's exports before its importer reads them.
 
+## Stopping a run
+
+```c
+void slate_set_step_limit(slate_vm * h, uint64_t n);
+void slate_cancel(slate_vm * h);
+int32_t slate_outcome(slate_vm * h);
+```
+
+A program that never ends, or that takes longer than you will give it, is the host's to stop, and there
+are two ways: a limit set beforehand, and a cancel from another thread.
+
+`slate_set_step_limit(vm, n)` allows each `slate_eval`, `slate_call`, `slate_pump` and
+`slate_run_until_idle` at most `n` steps, counted afresh for each. `0` is no limit, and is what a new
+handle has. **A step is one turn of a loop or one call**, and a builtin asked for a lot of work takes as
+many as that work is worth, before it does it.
+
+- **The count is exact.** One version of slate, one program and one limit stop at the same place every
+  time, whatever the machine, the time it takes or the heap it has. A program that waits is counted the
+  same, though what arrives from outside it, and in which order, is not slate's to fix.
+- **A call made from inside a host function is part of the run it is inside**, and spends that run's
+  steps.
+- **How long a step takes depends on the machine**: a few million are a fraction of a second on most.
+  Run the longest program you mean to allow under a few limits and set it well above the one it needs.
+
+`slate_cancel(vm)` ends the run a handle is making. **It may be called from any thread**, and is the one
+function that may be while another thread is inside a call on the same handle. It wakes a program that is
+waiting — in a long `sleep`, on a socket, for a promise nobody will settle.
+
+- **A cancel that arrives while nothing is running stops the next run and is then spent**: that run
+  answers as a cancelled one without starting, and the one after it is an ordinary run. So a cancel that
+  comes just before the call it was meant for still stops it, and one that comes just after the end
+  stops the next. A host that wants neither says which run it means with a lock of its own.
+- **A builtin already at work is not interrupted**: the cancel is seen when it has finished.
+- **`slate_free` is not to be raced.** A handle is freed once every thread that might cancel it has
+  finished with it.
+
+```c
+void *deadline(void *vm) {
+    sleep(2);
+    slate_cancel(vm);
+    return NULL;
+}
+```
+
+A stopped `slate_eval` or `slate_call` answers `1`, a stopped `slate_pump` or `slate_run_until_idle`
+answers `-1`, and `slate_error` says which it was and points at the line it had reached.
+`slate_outcome(vm)` answers how the last of those four calls ended:
+
+| Constant | Value | The call |
+|---|---|---|
+| `SLATE_OUTCOME_FINISHED` | 0 | came to its end |
+| `SLATE_OUTCOME_FAILED` | 1 | was refused, or faulted |
+| `SLATE_OUTCOME_EXITED` | 2 | ended at an `exit` |
+| `SLATE_OUTCOME_STEP_LIMIT` | 3 | reached its step limit |
+| `SLATE_OUTCOME_CANCELLED` | 4 | was cancelled |
+| `SLATE_OUTCOME_OUT_OF_MEMORY` | 5 | ran out of memory |
+
+**The program cannot catch a stop.** It passes every `catch` and every `assertFaults`, it rejects no
+promise, and it ends a `toString`, a comparator or a callback as it ends a loop. Nor is the program
+given a last word: **the releases of its `using` blocks are not run**, so a file it was half way through
+writing is left as it stood.
+
+**After a step limit or a cancel the handle goes on working.** The next call runs, and finds what
+earlier calls defined and what the stopped one had assigned. Everything else the stopped run began is
+dropped: its timers, its sockets, its child processes, its actors and every `async` call it left
+waiting, with nothing of them happening later or being reported against a later call. An open SQLite
+transaction or LMDB write is rolled back and the store stays open. In manual mode this takes what an
+earlier call had left pending too, the loop being one. After running out of memory the handle is spent,
+as [Limits](#limits) says.
+
+What a limit does and does not cover:
+
+- **Charged by size**: walking, copying, sorting and comparing arrays, sets, maps and objects; building,
+  searching, splitting and comparing text; ranges read into arrays; arithmetic on integers wider than 64
+  bits, and writing or reading one; `parseJSON` and `toJSON`; compression; digests; images. `pbkdf2` is
+  charged for its iterations and `argon2` for its memory and its passes.
+- **A regular expression has a budget of its own**, which one search cannot pass, and is charged for the
+  text it read; one that spends the whole budget is charged a million steps.
+- **Reading a program is not charged**: parsing and checking it takes time in proportion to its length,
+  so bound the length of a source you did not write.
+- **An actor runs on a thread of its own, under a copy of the limit** that lasts it for its whole life,
+  so a program that may spawn actors may do that much work in each.
+- **Not charged**: what an SQLite query does inside the database, a synchronous file operation however
+  long the file, what a child process does, and the work of a host function.
+
 ## From a sysl program
 
 slate is a sysl package as well as a program, so a program written in sysl needs neither the archive nor
@@ -401,6 +486,6 @@ builds and runs it.
   `elif` in one ladder is a level as well.
 - **One call at a time on a handle.** Each call enters the handle's interpreter and leaves it, so two
   threads may each drive a handle of their own, but calls on ONE handle from several threads at once
-  are not allowed — serialise them in C.
+  are not allowed — serialise them in C. `slate_cancel` is the exception.
 - **Building the archive needs the compiler slate itself needs**: the `sysl` key in `sysl.hocon` names
   the oldest that will do.

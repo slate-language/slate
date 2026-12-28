@@ -12,7 +12,10 @@
  * `slate_on_output` hands C every line a program prints instead of writing it to stdout.
  *
  * And a host with a loop of its own turns slate's from it: `slate_set_manual_loop` makes a program
- * come back before its timers fire, and `slate_pump` runs them when C says. */
+ * come back before its timers fire, and `slate_pump` runs them when C says.
+ *
+ * A program that would never end is C's to stop: `slate_set_step_limit` says how much one call may do,
+ * and `slate_outcome` whether that is what ended it. */
 
 #include <stdio.h>
 #include <string.h>
@@ -122,6 +125,17 @@ int main(void) {
     printf("idle: %d\n", busy);
 
     slate_set_manual_loop(vm, 0);
+
+    /* A program that never ends, stopped by its host, and the interpreter as good as it was. */
+    slate_on_output(vm, NULL, NULL);
+    slate_set_step_limit(vm, 100000);
+
+    int32_t stopped = run(vm, "spin.sl", "while true\n    1");
+
+    printf("stopped: %d, by the step limit: %s\n", stopped,
+           slate_outcome(vm) == SLATE_OUTCOME_STEP_LIMIT ? "yes" : "no");
+    printf("again: %d\n", run(vm, "again.sl", "print(double(4))"));
+
     slate_free(vm);
     return 0;
 }

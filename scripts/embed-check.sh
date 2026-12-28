@@ -67,6 +67,9 @@ pending: 1
 descriptor: yes, wait: yes
 [loop] tick
 idle: 0
+stopped: 1, by the step limit: yes
+8
+again: 0
 EOF
 fi
 
@@ -144,6 +147,9 @@ grep -hE 'slate_register|slate_on_output' "$prefix/include/slate.h" || true
 
 # The loop a host owns: the mode, the turn, the blocking drain, and the two things a `poll` reads.
 grep -hE 'slate_set_manual_loop|slate_pump|slate_run_until_idle|slate_loop_fd|slate_loop_timeout' "$prefix/include/slate.h" || true
+
+# What stops a run, and the numbers a C program reads its end by.
+grep -hE 'slate_set_step_limit|slate_cancel|slate_outcome|SLATE_OUTCOME_' "$prefix/include/slate.h" || true
 
 echo "embed-check: OK"
 rm -rf "$work"
