@@ -340,7 +340,9 @@ dev/slatelang/slate/
     builtin_io.sysl the sockets and the file system among them
     stdlib.sysl     the modules slate brings with it, and what each one exports
     js.sysl         the same tree read a second time, as JavaScript
+    cli.sysl        the command line: which command was asked for, and what the shell hears
     tests_*.sysl    what all of it claims, run by `sysl test .`
+bin/slate.sysl      where the `slate` program begins
 examples/tour.sl    the language in one file
 examples/match.sl   the patterns, in another
 examples/script.sl  a `#!` script: its arguments and its exit status

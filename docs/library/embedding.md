@@ -335,6 +335,48 @@ Here a short sleep stands in for the `poll`.
 - **A program that `await`s at its own top level is still settled before `slate_eval` returns**, in
   either mode — the rule that gives an imported file's exports before its importer reads them.
 
+## From a sysl program
+
+slate is a sysl package as well as a program, so a program written in sysl needs neither the archive nor
+the header: it depends on slate and calls the module, `dev.slatelang.slate`. A dependency names a
+checkout by its path:
+
+```hocon
+dependencies {
+  slate { path = "../slate" }
+}
+```
+
+```sysl
+import dev.slatelang.slate.{Vm, dispose_vm, enter, leave, new_vm, run_bytes}
+import sysl.buf.{buf}
+
+main()
+    val vm: &Vm = new_vm(16 * 1024 * 1024)
+    val was = enter(&*vm)
+
+    run_bytes("host", "hello.sl", "print(6 * 7)".bytes, buf(), line -> println(line), report -> eprintln(report))
+
+    leave(was)
+    dispose_vm(&*vm)
+end main
+```
+
+`new_vm` makes an interpreter with a heap of that many bytes, and what runs between `enter` and `leave`
+runs in it. `run_bytes` answers the status `slate <file>` would have exited with, and hands the
+program's output and slate's complaints to the two functions given last.
+
+- **The machine that builds it needs what building slate needs**: `pkg-config`, OpenSSL, libuv, and the
+  library behind each feature that is on. `slate { path = "../slate", default_features = false }` leaves
+  the optional six out, and `features = [lmdb]` beside it puts one back.
+- **Your own manifest sets `optimization`, `lto` and `link`.** sysl reads those from the project being
+  built and from no dependency.
+- **The names of the C functions above are taken.** A program exporting a `slate_free` of its own is
+  refused.
+
+`examples/package/` in the repository is a whole program built this way, and `scripts/package-check.sh`
+builds and runs it.
+
 ## Limits
 
 - **64 handles may be live in one process.** `slate_new` answers null past that; a freed handle's
