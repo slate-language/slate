@@ -61,13 +61,18 @@ is a single declaration.
 **`new_vm(ceiling)`, `enter`, `leave`, `dispose_vm` — and that is the whole of the surface.**
 
 ```sysl
-var second = new_vm(4194304)
-val was = enter(&second)
+val second: &Vm = new_vm(4194304)
+val was = enter(&*second)
 val said = out("print(6 * 7)")
 
 leave(was)
-dispose_vm(&second)
+dispose_vm(&*second)
 ```
+
+- **The VM is boxed because `enter` keeps its address**, in the thread-local `current()` reads. A
+  local's storage ends with its frame, so the compiler refuses the address of one there. The box
+  belongs to one thread, its count not being atomic: it is made, entered, disposed and released where
+  it runs.
 
 - **`new_vm(ceiling)` `malloc`s a block of `ceiling` bytes and lays the VM's `gc.Heap` over it.**
   `gc.heap(base, cap)` has always taken the block it works over, so a second VM is a second `base`
@@ -108,13 +113,13 @@ own is built over a loop of its own:
 
 ```sysl
 val lp = libuv.new_loop().expect("a loop of this thread's own")
-var mine = new_vm(4194304, lp)
-val was = enter(&mine)
+val mine: &Vm = new_vm(4194304, lp)
+val was = enter(&*mine)
 
 val said = out("setTimeout(() -> print(\"hello\"), 1)")
 
 leave(was)
-dispose_vm(&mine)
+dispose_vm(&*mine)
 lp.close().expect("the thread's loop closes")
 ```
 

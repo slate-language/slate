@@ -71,6 +71,9 @@ mark_scheduler(h: *gc.Heap)
     for i in 0..<v.rejections.len()
         gc.mark(h, ptr_cast(v.rejections[i]))
 
+    for i in 0..<v.deferred_wakes.len()
+        gc.mark(h, ptr_cast(v.deferred_wakes[i]))
+
     for i in 0..<v.fault_watches.len()
         gc.mark(h, ptr_cast(v.fault_watches[i].watched))
         gc.mark(h, ptr_cast(v.fault_watches[i].out))
@@ -160,6 +163,7 @@ reset_async()
     v.ready.clear()
     v.ready_head = 0
     v.rejections.clear()
+    v.deferred_wakes.clear()
     v.fault_watches.clear()
     reset_combinations()
 
@@ -286,7 +290,15 @@ private promise_signal(pr: *PromiseObj) -> Signal =
         failure_in(pr.at, pr.src, s"this failed inside an `async` function whose promise nothing awaited: ${pr.message}", None)
 
 // Queue everything that was waiting on this.
+//
+// **Telling a combination settles the promise it answers, which wakes what waited on that one**, so
+// `all([all([all(...)])])` comes back here once a level inside the last. Where the native stack is
+// nearly spent the promise is put by, and `run_microtasks` tells the rest from the top.
 private wake(pr: *PromiseObj)
+    if stack_spent()
+        current().deferred_wakes.push(pr)
+        return
+
     for i in 0..<pr.waiters.len()
         current().ready.push(Resumption(pr.waiters[i], pr.value, pr.failed, pr.thrown, pr.message, pr.at, pr.src, pr.quit, pr.quit_status))
 
@@ -360,6 +372,8 @@ end reported_rejection
 // the one that makes an async function readable: everything above the first `await` has already
 // happened by the time the caller sees the promise.
 start_async(c: *ClosureObj, args: Buf[Value], at: Span) -> Step
+    if stack_spent() then return Err(nested_too_deep(at))
+
     val mark = root_mark()
     val emark = env_mark()
 
@@ -489,6 +503,18 @@ end finish_call
 run_microtasks()
     loop
         val v = current()
+
+        // Taken off the list while its values are still rooted by it, and each may put another there.
+        if v.deferred_wakes.len() > 0
+            val pr = v.deferred_wakes[v.deferred_wakes.len() - 1]
+            val mark = root_mark()
+
+            hold(Promise(pr))
+            v.deferred_wakes.truncate(v.deferred_wakes.len() - 1)
+            wake(pr)
+            release(mark)
+            continue
+        end if
 
         if v.ready_head >= v.ready.len()
             // Everything queued has run, so the buffer starts again from nothing.

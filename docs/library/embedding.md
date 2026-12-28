@@ -89,7 +89,9 @@ size_t slate_error_len(slate_vm * h);
 
 - `slate_version` is what `slate --version` answers, NUL-terminated, good for the life of the process.
 - `slate_new` makes an interpreter with a heap and an event loop of its own. `heap_bytes` of `0`
-  takes the size `slate` itself uses. It answers null where 64 handles are already live.
+  takes the size `slate` itself uses. It answers null where 64 handles are already live, where the
+  system has no such heap to give, and where `heap_bytes` is too small for any program to start in
+  (under 256 KiB).
 - `slate_free` gives everything back — the heap, with every finalizer run, and the loop. A pointer
   it never handed out, or one already freed, is ignored.
 - `slate_eval` takes the program as a pointer and a length, and `name` is what a diagnostic quotes as
@@ -339,6 +341,20 @@ Here a short sleep stands in for the `poll`.
 
 - **64 handles may be live in one process.** `slate_new` answers null past that; a freed handle's
   slot is taken again.
+- **`heap_bytes` bounds what a program holds**, the contents of its strings, arrays and byte buffers
+  included. A call that would build something past the limit — `"x".repeat(2000000000)`, a range read
+  into an array, a small stream that unpacks into a large one — is refused before it is built. While
+  one value is being made, its working storage may briefly stand beside it, so leave the process some
+  room above the limit.
+- **Running out of memory ends the program and cannot be caught by it.** The call answers `1` and
+  `slate_error` says `this program has run out of memory`, at the line that asked. **Free the handle
+  and make a new one**: every later call on that handle answers the same.
+- **Nesting is bounded by the thread's stack, and going past it is a diagnostic.** Calls made from
+  inside a builtin's callback, a `toString`, an operator method or a generator, source nested in
+  brackets or blocks, and values nested in values are each refused with a line to look at, and the
+  handle goes on working. An ordinary call that calls itself stops 10,000 deep.
+- **A thread that calls slate needs 512 KiB of stack**, which is what macOS gives a secondary thread.
+  About 150 levels of nested source fit in that, whatever the thread's real size.
 - **One call at a time on a handle.** Each call enters the handle's interpreter and leaves it, so two
   threads may each drive a handle of their own, but calls on ONE handle from several threads at once
   are not allowed — serialise them in C.

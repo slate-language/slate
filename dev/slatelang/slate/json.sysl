@@ -31,6 +31,18 @@ do_parse_json(args: Args, at: Span) -> Step
         Str(p) -> p.s
         other -> return fault(at, s"`parseJSON` takes a string, and this is ${other.type_name()}")
 
+    // Every value in a document has a comma or a bracket of its own, so counting those bounds the tree
+    // before there is one.
+    var marks: usize = 1
+
+    if current().payload_capped
+        for i in 0..<text.bytes.len
+            val c = text.bytes[i]
+
+            if c == ',' || c == '[' || c == '{' then marks += 1
+
+    room_for(marks * sizeof(json.Json) * 2, at)?
+
     val src = source_of("json", text)
 
     json.parse(src) match
@@ -59,8 +71,8 @@ do_to_json(args: Args, at: Span) -> Step
     else
         0
 
-    var path: Buf[*u8] = buf()
-    val j = json_of_slate(args.at(0), at, &path)?
+    var walk = json_walk(indent)
+    val j = json_of_slate(args.at(0), at, &walk)?
 
     Ok(str_value(if indent == 0 then s"${j}" else json.pretty(j, indent)))
 end do_to_json
@@ -73,6 +85,8 @@ end do_to_json
 // Not `private`: `spawn.sysl` decodes a message off a channel with it, a message being one JSON
 // value and nothing else.
 slate_of_json(j: json.Json, at: Span) -> Step
+    if memory_gone() then return Err(out_of_memory(at))
+
     j match
         json.Json.Null -> Ok(Value.Null)
         Bool(b) -> Ok(Value.Bool(b))
@@ -135,6 +149,18 @@ private on_the_path(path: *Buf[*u8], here: *u8) -> bool
 
 // The other direction, where the mapping can fail.
 //
+// A document being made: the containers the walk is inside, how far each level will be indented, and
+// about how many bytes the tree and its text come to so far. **Counted as it is built**, one value
+// standing in many places being written in all of them -- so the size of what is walked says nothing
+// about the size of what comes out.
+struct JsonWalk
+    path: Buf[*u8]
+    indent: usize
+    made: usize
+
+// Not `private`: `channel.sysl` and `window.sysl` write a document of their own.
+json_walk(indent: usize = 0) -> JsonWalk = JsonWalk(buf(), indent, 0)
+
 // **A value with no JSON form is a FAULT naming it, and that is where slate parts company with
 // node.** `JSON.stringify` drops a function and an `undefined` silently from an object and turns
 // them into `null` inside an array -- so a request body goes out with a field missing and nothing
@@ -142,7 +168,18 @@ private on_the_path(path: *Buf[*u8], here: *u8) -> bool
 // at the value that has no encoding.
 // Not `private`: a message written to a channel is JSON and nothing else, so `spawn.sysl` refuses
 // what will not render in these very words.
-json_of_slate(v: Value, at: Span, path: *Buf[*u8]) -> Result[json.Json, Signal]
+json_of_slate(v: Value, at: Span, walk: *JsonWalk) -> Result[json.Json, Signal]
+    if stack_spent() then return Err(walk_too_deep(at, "write as JSON", walk.path.len()))
+
+    val path = &walk.path
+
+    walk.made += sizeof(json.Json) + walk.indent * path.len() + (v match
+        Str(p) -> p.s.bytes.len
+        Bytes(b) -> b.data.len() * (sizeof(json.Json) + walk.indent * (path.len() + 1))
+        _ -> 0)
+
+    room_for(walk.made, at)?
+
     v match
         Value.Null -> Ok(json.Json.Null)
         Bool(b) -> Ok(json.Json.Bool(b))
@@ -167,7 +204,7 @@ json_of_slate(v: Value, at: Span, path: *Buf[*u8]) -> Result[json.Json, Signal]
         // JSON has nowhere to say the type, and a document read back is text from outside the
         // program -- so it comes back the bare representation and becomes the type again only where
         // the declaring file says so, which is exactly the rule the type exists to keep.
-        Veiled(p) -> json_of_slate(p.rep, at, path)
+        Veiled(p) -> json_of_slate(p.rep, at, walk)
         // **A BUFFER ENCODES AS THE ARRAY OF ITS NUMBERS, which is what it encoded as before it was a
         // kind.** Every program that puts bytes in a JSON document, and every reader of one, was
         // written against that shape -- `toBytes(s)` answered the array and `JSON.stringify` of it is
@@ -194,7 +231,7 @@ json_of_slate(v: Value, at: Span, path: *Buf[*u8]) -> Result[json.Json, Signal]
             var items: Buf[json.Json] = buf()
 
             for i in 0..<a.items.len()
-                items.push(json_of_slate(a.items[i], at, path)?)
+                items.push(json_of_slate(a.items[i], at, walk)?)
 
             path.truncate(path.len() - 1)
             Ok(json.Json.Arr(items))
@@ -217,7 +254,7 @@ json_of_slate(v: Value, at: Span, path: *Buf[*u8]) -> Result[json.Json, Signal]
             for i in 0..<entry_count(t)
                 val e = entry_at(t, i)
 
-                if !e.dead then items.push(json_of_slate(e.key, at, path)?)
+                if !e.dead then items.push(json_of_slate(e.key, at, walk)?)
 
             path.truncate(path.len() - 1)
             Ok(json.Json.Arr(items))
@@ -237,8 +274,8 @@ json_of_slate(v: Value, at: Span, path: *Buf[*u8]) -> Result[json.Json, Signal]
                 if !e.dead
                     var pair: Buf[json.Json] = buf()
 
-                    pair.push(json_of_slate(e.key, at, path)?)
-                    pair.push(json_of_slate(e.value, at, path)?)
+                    pair.push(json_of_slate(e.key, at, walk)?)
+                    pair.push(json_of_slate(e.value, at, walk)?)
                     items.push(json.Json.Arr(pair))
 
             path.truncate(path.len() - 1)
@@ -275,10 +312,17 @@ json_of_slate(v: Value, at: Span, path: *Buf[*u8]) -> Result[json.Json, Signal]
 
                     path.push(here)
 
-                    val encoded = json_of_slate(said, at, path)?
+                    // **Held, nothing else holding what a hook has just answered** and the walk
+                    // below it calling hooks of its own.
+                    val mark = root_mark()
 
+                    hold(said)
+
+                    val encoded = json_of_slate(said, at, walk)
+
+                    release(mark)
                     path.truncate(path.len() - 1)
-                    return Ok(encoded)
+                    return encoded
                 None -> ()
 
             // **A CLASS is a declaration rather than data**, and its members are a constructor and a
@@ -320,7 +364,7 @@ json_of_slate(v: Value, at: Span, path: *Buf[*u8]) -> Result[json.Json, Signal]
                         Str(kp) -> kp.s
                         other -> return Err(failure(at, s"a JSON name is a string, and this object has a key that is ${other.type_name()}"))
 
-                    members.push(json.Member(key, json_of_slate(e.value, at, path)?))
+                    members.push(json.Member(key, json_of_slate(e.value, at, walk)?))
 
             path.truncate(path.len() - 1)
             Ok(json.Json.Obj(members))

@@ -1,0 +1,246 @@
+module dev.slatelang.slate
+@tests
+
+import sh.sysl.libuv
+import sysl.text.{Search, cstring, from_utf8_unchecked, str_builder}
+
+// A hostile program in an embedded VM: whatever it does, the host hears a diagnostic and goes on.
+//
+// **Every program here once ended the process**, by running off the end of the native stack through
+// something a builtin was waiting for. The source that nests is `tests_sandbox_source.sysl`'s and the
+// memory is `tests_sandbox_memory.sysl`'s; the helpers all three use are here, and none is `private`
+// for that reason.
+
+// What one program did in a VM of its own: the status, the diagnostic, and whether the same handle
+// still ran a program afterwards.
+struct Hosted
+    status: i32
+    said: string
+    after: i32
+
+// Run a program in a fresh handle, and then another small one in the same handle.
+hosted(program: string, heap: usize = 67108864) -> Hosted
+    val h = embed_new(heap)
+
+    assert(h != null, "the handle was made")
+
+    val ran = run_twice(h, program)
+
+    embed_free(h)
+    ran
+end hosted
+
+private run_twice(h: *Embedded, program: string) -> Hosted
+    val status = handed(h, program)
+    val said = from_utf8_unchecked(embed_error(h)[0..<embed_error_len(h)]).copy()
+
+    Hosted(status, said, handed(h, "val still = 1"))
+end run_twice
+
+// A program handed to a handle as C hands one over.
+handed(h: *Embedded, program: string) -> i32
+    val text = cstring(program)
+    val file = cstring("host.sl")
+
+    embed_eval(h, text.ptr, text.len, file.ptr, file.len)
+
+// The stack macOS gives a secondary thread, which is the smallest a host is likely to call from.
+const SmallStack: usize = 524288
+
+// What a program does on a thread with a small stack. **Text crosses as a block of bytes**, a string's
+// count not being atomic, and one thread at a time touches any of this: the caller waits in `join`
+// for as long as the other runs.
+@unchecked(Share)
+private struct SmallRun
+    program: *u8
+    program_len: usize
+    status: i32
+    said: *u8
+    said_len: usize
+    after: i32
+end SmallRun
+
+on_small_stack(program: string, stack: usize = SmallStack) -> Hosted
+    val box: &sync SmallRun = SmallRun(block_of_text(program), program.bytes.len, -1, null, 0, -1)
+    val t = libuv.thread_with_stack(() -> small_run(box), stack).expect("the thread started")
+
+    t.join().expect("the thread ended")
+
+    val ran = Hosted(box.status, text_of_block(box.said, box.said_len), box.after)
+
+    drop_block(box.program)
+    drop_block(box.said)
+    ran
+end on_small_stack
+
+// **A handle built here and not by `slate_new`**, whose table of them is every thread's: what this
+// asks about is the VM a call runs on, which is made and entered the same way.
+private small_run(box: &sync SmallRun)
+    val lp = libuv.new_loop().expect("a loop of this thread's own")
+    val vm = vm_if_room(67108864, lp).expect("a heap")
+    val h: &Embedded = Embedded(vm, cstring(""), program_session(), cstring(""), null, null, 0, false)
+    val ran = run_twice(&*h, text_of_block(box.program, box.program_len))
+
+    box.status = ran.status
+    box.after = ran.after
+    box.said = block_of_text(ran.said)
+    box.said_len = ran.said.bytes.len
+    given_back(&h.vm)
+end small_run
+
+// `piece` written `n` times.
+times(piece: string, n: usize) -> string
+    var out = str_builder()
+
+    for _ in 0..<n
+        out.push(piece)
+
+    out.finish()
+end times
+
+// A refusal the host can read: it failed, it said this, it pointed at a line of the program, and the
+// handle is still good.
+refused_with(ran: Hosted, wanted: string)
+    assert_eq(ran.status, 1, ran.said)
+    assert(ran.said.contains(wanted), s"wanted `${wanted}` in: ${ran.said}")
+    assert(ran.said.contains("host.sl:"), s"and a line of the program: ${ran.said}")
+    assert_eq(ran.after, 0, "and the handle runs the next program")
+end refused_with
+
+private const TooNested: string = "these calls are nested deeper than slate will go"
+
+// On the main thread's stack and on a small one, the answer is the same.
+private endless(program: string)
+    refused_with(hosted(program), TooNested)
+    refused_with(on_small_stack(program), TooNested)
+
+@test
+A_RECURSION_THROUGH_maps_CALLBACK_IS_A_FAULT_AND_NOT_A_CRASH() =
+    endless("f(n) = [n].map(x -> f(x + 1))\nprint(f(0))")
+
+@test
+A_RECURSION_THROUGH_A_SORTS_COMPARATOR_IS_A_FAULT_AND_NOT_A_CRASH() =
+    endless("f(n) = [2, 1].sorted((a, b) -> f(n + 1))\nprint(f(0))")
+
+@test
+A_RECURSION_THROUGH_filter_IS_A_FAULT() =
+    endless("f(n) = [n].filter(x -> f(x + 1))\nprint(f(0))")
+
+@test
+A_RECURSION_THROUGH_reduce_IS_A_FAULT() =
+    endless("f(n) = [n].reduce((a, x) -> f(x + 1), 0)\nprint(f(0))")
+
+@test
+A_RECURSION_THROUGH_flatMap_IS_A_FAULT() =
+    endless("f(n) = [n].flatMap(x -> f(x + 1))\nprint(f(0))")
+
+@test
+A_toString_THAT_PRINTS_ANOTHER_OF_ITSELF_IS_A_FAULT() =
+    endless("class A\n    var n\n    toString(self) = string(A(self.n + 1))\nprint(string(A(0)))")
+
+@test
+A_toJSON_THAT_ENCODES_ANOTHER_OF_ITSELF_IS_A_FAULT() =
+    endless("class A\n    var n\n    toJSON(self) = toJSON(A(self.n + 1))\nprint(toJSON(A(0)))")
+
+@test
+AN_EQUALITY_METHOD_THAT_COMPARES_ANOTHER_OF_ITSELF_IS_A_FAULT()
+    val program = "class A\n    var n\n    ==(self, o) = A(self.n + 1) == A(self.n + 2)\nprint(A(0) == A(1))"
+
+    refused_with(hosted(program), "deeper than slate will")
+    refused_with(on_small_stack(program), "deeper than slate will")
+
+@test
+A_hash_THAT_LOOKS_UP_ANOTHER_OF_ITSELF_IS_A_FAULT() =
+    endless("class A\n    var n\n    hash(self) = Set([A(self.n + 1)]).size\nprint(Set([A(0)]))")
+
+@test
+A_getter_THAT_MAPS_OVER_ITSELF_IS_A_FAULT() =
+    endless("class A\n    var n\n    get next(self) = [0].map(x -> A(self.n + 1).next)\nprint(A(0).next)")
+
+@test
+A_TIMERS_CALLBACK_REACHES_THE_SAME_LIMIT_AND_ITS_FAULT_ENDS_ONE_CALL_AND_NOT_THE_NEXT()
+    val program = "f(n) = [n].map(x -> f(x + 1))\nsetTimeout(() -> f(0), 1)"
+
+    refused_with(hosted(program), TooNested)
+    refused_with(on_small_stack(program), TooNested)
+
+@test
+AN_OPERATOR_METHOD_THAT_USES_ITS_OWN_OPERATOR_IS_A_FAULT()
+    // Whichever depth is met first: an operator method may run on the machine's own frames.
+    val program = "class A\n    var n\n    +(self, o) = A(self.n + 1) + o\nprint(A(0) + A(1))"
+    val here = hosted(program)
+    val small = on_small_stack(program)
+
+    assert_eq(here.status, 1, here.said)
+    assert(here.said.contains("deep"), here.said)
+    assert_eq(small.status, 1, small.said)
+    assert(small.said.contains("deep"), small.said)
+end AN_OPERATOR_METHOD_THAT_USES_ITS_OWN_OPERATOR_IS_A_FAULT
+
+@test
+AN_async_FUNCTION_THAT_CALLS_ITSELF_IS_A_FAULT() =
+    endless("async f(n) = f(n + 1)\nf(0)")
+
+@test
+A_GENERATOR_DRIVING_ANOTHER_OF_ITSELF_IS_A_FAULT() =
+    endless("g(n)\n    for x in g(n + 1)\n        yield x\nprint(array(g(0)))")
+
+@test
+PLAIN_RECURSION_STILL_STOPS_AT_ITS_OWN_DEPTH_WITH_ITS_OWN_SENTENCE()
+    refused_with(hosted("f(n) = f(n + 1) + 1\nf(0)"), "10000")
+    refused_with(on_small_stack("f(n) = f(n + 1) + 1\nf(0)"), "10000")
+
+// The control for everything above: a depth a program has a use for is not refused.
+@test
+A_HUNDRED_CALLBACKS_INSIDE_ONE_ANOTHER_RUN_ON_A_SMALL_STACK()
+    val program = "f(n) = if n == 0 then 7 else [n].map(x -> f(x - 1))[0]\nassert(f(100) == 7)"
+
+    assert_eq(hosted(program).said, "")
+    assert_eq(on_small_stack(program).said, "")
+
+// The depth is caught like any other fault, being the program's own mistake to deal with.
+@test
+A_PROGRAM_MAY_CATCH_THE_DEPTH_OF_ITS_OWN_CALLBACKS()
+    val ran = hosted("f(n) = [n].map(x -> f(x + 1))\nvar said = \"\"\ntry\n    f(0)\ncatch e\n    said = e.message\nassert(said.contains(\"nested deeper\"))")
+
+    assert_eq(ran.said, "")
+    assert_eq(ran.status, 0)
+
+// -- values nested without end ----------------------------------------------------------------------
+
+// An array inside an array, a hundred thousand of them.
+private const Deep: string = "deep()\n    var a = []\n    for i in 0..<100000\n        a = [a]\n    a\nval a = deep()\n"
+
+private walked(program: string, doing: string)
+    refused_with(hosted(Deep + program), doing)
+    refused_with(on_small_stack(Deep + program), doing)
+
+@test
+PRINTING_A_VALUE_NESTED_WITHOUT_END_IS_A_FAULT() = walked("val s = string(a)", "slate will print")
+
+@test
+ENCODING_A_VALUE_NESTED_WITHOUT_END_IS_A_FAULT() = walked("val s = toJSON(a)", "slate will write as JSON")
+
+@test
+COMPARING_TWO_VALUES_NESTED_WITHOUT_END_IS_A_FAULT() = walked("print(a == deep())", "slate will compare")
+
+@test
+A_VALUE_NESTED_WITHOUT_END_IS_COLLECTED_AND_FROZEN_WITHOUT_A_WALK_DOWN_THE_STACK()
+    val program = Deep + "val b = freeze(deep())\nfor i in 0..<100\n    val junk = \"x\".repeat(100000)\nassert(a.length == 1)"
+
+    assert_eq(on_small_stack(program).said, "")
+
+@test
+A_DOCUMENT_NESTED_WITHOUT_END_IS_AN_ERROR_parseJSON_ANSWERS()
+    val program = "val r = parseJSON(\"[\".repeat(100000))\nassert(!r.ok)"
+
+    assert_eq(on_small_stack(program).said, "")
+
+@test
+A_PATTERN_NESTED_WITHOUT_END_IS_REFUSED_ON_A_SMALL_STACK()
+    val program = "import { regex } from slate:regex\nregex(\"(\".repeat(200000) + \")\".repeat(200000))"
+    val ran = on_small_stack(program)
+
+    assert_eq(ran.status, 1)
+    assert(ran.said.contains("this is not a regular expression"), ran.said)
+    assert_eq(ran.after, 0)

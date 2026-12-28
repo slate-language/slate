@@ -1,0 +1,187 @@
+module dev.slatelang.slate
+
+import sh.sysl.parsing.*
+
+// How much of the native stack is left, and the three sentences said where there is too little.
+//
+// **An ordinary slate call costs no native stack** -- it pushes a frame on the machine, and
+// `MaxCallDepth` bounds those -- but some things a program writes nest a sysl frame inside another: a
+// callback a builtin is waiting for, a `toString` or an operator method, a generator's step, source
+// nested in brackets, a value nested in a value. Every one of them asks here before it goes a level
+// further in, so a program that nests without end is told so against a line instead of ending the
+// process, which for an embedded VM is somebody else's process.
+//
+// **What is measured is BYTES and not levels**, a level of one kind costing ten times a level of
+// another. The running thread's lowest usable address is fixed when a VM is entered, `enter` taking
+// it that `room` bytes lie below the frame it is called from; a check is one comparison against it.
+//
+// **Where the checks stand**: `apply` (every callback, hook, operator method and `async` call, and a
+// step of a generator beside it), the loops of `write_value`, `json_of_slate`, `same_in`, the actor
+// wire and the matcher, and `parse_source`, which turns what is left into a depth of nesting once for
+// a whole file. None of them is an instruction of the machine's loop.
+
+// What an entered VM may use where nothing said how large the thread's stack is.
+//
+// **A host may call from any thread, and 512 KiB is what macOS gives a secondary one**, so this and
+// `StackReserve` together stay inside that with 64 KiB of it left for the host's own frames.
+//
+// Not `private`: `enter` in `vm_state.sysl` is where it is the default.
+const EntryRoom: usize = 327680
+
+// The native stack an actor's thread is started with, and what its VM may use of that.
+const ActorStack: usize = 8388608
+const ActorRoom: usize = ActorStack - 2 * StackReserve
+
+// What the program's own VM may use of the main thread's stack, which is 8 MiB on both systems and
+// holds the environment and the arguments as well.
+private const ProgramRoom: usize = 6291456
+
+// What is kept clear below the lowest address a check allows.
+//
+// **A check is made on the way in to a level and the work of that level happens below it**: a file
+// read keeps a 64 KiB buffer in its frame, and a TLS handshake or a host function wants tens of
+// kilobytes. `EntryRoom` is counted without it.
+private const StackReserve: usize = 131072
+
+// The lowest address this thread may nest below, or zero where no VM has been entered on it.
+//
+// process-wide: ONE PER THREAD, being a fact about the thread's stack and not about any VM on it --
+// two VMs entered one inside the other share the stack they stand on.
+@thread_local
+private var stack_floor: usize = 0
+
+// process-wide: ONE PER THREAD for `stack_floor`'s reason. How many VMs are entered on it, and which
+// of those entries fixed the floor and so takes it away again.
+@thread_local
+private var entries: usize = 0
+
+// process-wide: ONE PER THREAD, as `entries` is.
+@thread_local
+private var floor_entry: usize = 0
+
+// About where the running frame is.
+@noinline
+private stack_here() -> usize
+    var marker: u8 = 0
+
+    usize(&marker)
+end stack_here
+
+private floor_below(room: usize) -> usize
+    val here = stack_here()
+
+    if here > room then here - room else 1
+
+// A VM is entered on this thread, with `room` bytes to use below here. **An entry inside another
+// keeps the floor the outer one fixed**, so a host function that calls slate that calls the host
+// again is measured from where the first of them began. Not `private`: `enter` is the caller.
+stack_entered(room: usize)
+    entries += 1
+
+    if stack_floor == 0
+        stack_floor = floor_below(room)
+        floor_entry = entries
+end stack_entered
+
+// The most recent entry is over. Not `private`: `leave` is the caller.
+stack_exited()
+    if entries == floor_entry
+        stack_floor = 0
+        floor_entry = 0
+
+    if entries > 0 then entries -= 1
+end stack_exited
+
+// The floor, fixed here for the one VM nothing enters: the program's own, which the main thread runs
+// and which first asks close to the top of its stack.
+private floor() -> usize
+    if stack_floor == 0 then stack_floor = floor_below(ProgramRoom)
+
+    stack_floor
+end floor
+
+// How many bytes may still be nested into.
+stack_room() -> usize
+    val here = stack_here()
+    val lowest = floor()
+
+    if here > lowest then here - lowest else 0
+end stack_room
+
+// Whether a level further in would go past what this thread has.
+stack_spent() -> bool = stack_here() < floor()
+
+// The refusal of a call that nests a native frame.
+nested_too_deep(at: Span) -> Signal =
+    failure(at, "these calls are nested deeper than slate will go -- each was made from inside a builtin, an operator or a hook that is still waiting for it, and a recursion this deep is usually one that never ends")
+
+// The refusal of a walk over a value.
+value_too_deep(at: Span, doing: string) -> Signal =
+    failure(at, s"this value is nested deeper than slate will ${doing} -- a structure this deep is usually one that was meant to be a list")
+
+// Which of the two a walk was stopped by, `depth` being how many containers it is inside. **A walk that
+// is hardly into a value was brought here by calls**, each a `toString` or a `toJSON` that began one of
+// its own, and a reader sent to look for a deep value would find none.
+walk_too_deep(at: Span, doing: string, depth: usize) -> Signal =
+    if depth < 8 then nested_too_deep(at) else value_too_deep(at, doing)
+
+// -- source ----------------------------------------------------------------------------------------
+
+// What one level of nested source costs the widest of the passes that walk it, each level being one
+// entry of `parse_expr_bp`, a statement, a pattern or an operator to the right of what it applies to.
+private const LevelBytes: usize = 1800
+
+// The most levels any file may nest, whatever the stack.
+private const MaxSourceDepth: usize = 3000
+
+// How many levels a file read here may nest, given the stack there is.
+source_depth() -> usize
+    val fits = stack_room() / LevelBytes
+
+    if fits > MaxSourceDepth then MaxSourceDepth else fits
+end source_depth
+
+// Take one more level, or refuse it: false is an answer to give back nothing and stop, the cursor
+// being at the end of the file. **`tall` is how deep the tree just read is**, which a run of operators
+// makes as surely as brackets do -- `1 + 1 + 1` is a node inside a node with no nesting written --
+// and what every later pass walks is the tree. The caller keeps the answer's partner:
+//
+//     if !source_enter(p) then return ...
+//     val outer = p.tall
+//     p.tall = 0
+//     ...
+//     source_leave(p, outer)
+source_enter(p: *Parser) -> bool
+    if p.too_deep.is_none() && p.nested >= p.deepest then p.too_deep = Some(p.here())
+
+    if p.too_deep.is_some()
+        // **Every way in puts the cursor back at the end**, a lambda's parameter list being tried and
+        // wound back: whatever loop is asking then finds nothing left to read.
+        while !p.at(Eof)
+            p.bump()
+
+        return false
+
+    p.nested += 1
+    true
+end source_enter
+
+// The level is read, and whatever holds it is at least one taller.
+source_leave(p: *Parser, outer: usize)
+    p.nested -= 1
+    source_taller(p)
+
+    if outer > p.tall then p.tall = outer
+end source_leave
+
+// What was just read is one node taller than it was.
+source_taller(p: *Parser)
+    p.tall += 1
+
+    if p.too_deep.is_none() && p.nested + p.tall > p.deepest then p.too_deep = Some(p.toks.previous())
+end source_taller
+
+// The one complaint about a file that nests too far. **It replaces every other**, the rest of the
+// file having been skipped and every bracket still open having complained about it.
+source_too_deep(at: Span) -> Diagnostic =
+    error(at, "this is nested deeper than slate will read -- give the inner part a name, or a function of its own")
