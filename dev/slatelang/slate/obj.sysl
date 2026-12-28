@@ -5,6 +5,7 @@ import sysl.raw.ptr_cast
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
+import sysl.text.StrBuilder
 import sysl.math.bigint.{BigInt, zero as big_zero}
 
 // The collected heap, and the objects in it.
@@ -144,6 +145,139 @@ recharge(was: usize, now: usize)
 // What the heap and everything hanging off it hold, which is the number both the schedule and the
 // ceiling read. **Cells alone is the figure that took a bug to learn was wrong.**
 heap_in_use() -> usize = gc.live_size(slate_heap()) + current().payload
+
+// -- asking before building -----------------------------------------------------------------------
+//
+// **A builtin gathers its answer in sysl storage and only then hands it to a cell**, so the charge
+// the cell takes arrives after the memory has been used: `"x".repeat(2000000000)` had its two
+// gigabytes before anything compared them with a limit. A builtin that knows how much it is about to
+// take asks here first, and one that finds out as it goes asks at every growth.
+
+// Below this nothing is asked: it is less than one step of the schedule, and asking costs a lookup.
+private const AskFrom: usize = 4096
+
+// The one sentence about a heap that is full, wherever it is found out.
+const MemoryGone: string = "this program has run out of memory"
+
+out_of_memory(at: Span) -> Signal = failure(at, MemoryGone)
+
+// Whether `n` more bytes fit under the limit, or the ordinary out-of-memory fault. **Only where the
+// limit bounds payload** (`Vm.payload_capped`): the program's own VM reads a file as large as the
+// machine will hold.
+//
+// **It may collect**, so what the caller is holding has to be rooted -- a builtin's arguments are,
+// standing on the operand stack for as long as it runs.
+room_for(n: usize, at: Span) -> Result[unit, Signal] =
+    if n < AskFrom || has_room(n) then Ok(()) else Err(out_of_memory(at))
+
+// The same for `n` slate values in a `Buf`, a count past what a `usize` of bytes can say being past
+// any limit there is.
+room_for_values(n: usize, at: Span) -> Result[unit, Signal] =
+    room_for(if n > 0xffffffffffff then 0xffffffffffff else n * sizeof(Value), at)
+
+// Whether `n` more bytes fit, collecting to find out, with the VM marked as full where they do not.
+@noinline
+private has_room(n: usize) -> bool
+    val v = current()
+
+    if !v.payload_capped then return true
+    if v.heap_exhausted then return false
+    if n > v.heap_limit then return full(v)
+    if heap_in_use() + n <= v.heap_limit then return true
+
+    collect_now()
+
+    if heap_in_use() + n <= v.heap_limit then true else full(v)
+end has_room
+
+// Whether `n` more bytes fit as things stand, collecting nothing: what a diagnostic asks, being
+// composed about values no root need hold.
+fits_now(n: usize) -> bool
+    if n < AskFrom then return true
+
+    val v = current()
+
+    !v.payload_capped || (n <= v.heap_limit && heap_in_use() + n <= v.heap_limit)
+end fits_now
+
+// The most a decompressor may make of a stream whose caller allows `asked` bytes: that, or what is
+// left under the limit where it is less. **A third of what is left**, a stream being unpacked into
+// storage it may outgrow, then into a buffer, then into the value.
+most_unpacked(asked: usize) -> usize
+    val v = current()
+
+    if !v.payload_capped then return asked
+    if asked <= v.heap_limit && heap_in_use() + asked * 3 <= v.heap_limit then return asked
+
+    collect_now()
+
+    val used = heap_in_use()
+    val left = if used < v.heap_limit then (v.heap_limit - used) / 3 else 0
+
+    if asked < left then asked else left
+end most_unpacked
+
+// What to say of a stream that would not fit in `most_unpacked(asked)`: nothing, where that was the
+// caller's own limit and so the caller's own sentence, or that memory has run out.
+unpacked_past(asked: usize, at: Span) -> Result[unit, Signal]
+    if most_unpacked(asked) == asked then return Ok(())
+
+    full(current())
+    Err(out_of_memory(at))
+end unpacked_past
+
+private full(v: *Vm) -> bool
+    v.heap_exhausted = true
+    false
+
+// Add a value to an answer being gathered in a `Buf`, asking for the storage a growth takes. The
+// value is held across the asking; **what is already in `out` has to be rooted by the caller**.
+gather(out: *Buf[Value], v: Value, at: Span) -> Result[unit, Signal]
+    if out.len() == out.cap() && out.len() >= AskFrom / sizeof(Value)
+        val mark = root_mark()
+
+        hold(v)
+
+        val room = room_for_values(out.cap() * 2, at)
+
+        release(mark)
+        room?
+
+    out.push(v)
+    Ok(())
+end gather
+
+// Whether text being built may take `more` bytes, asked in front of each push. **What is asked for is
+// the whole of it so far**, none of it being charged to anybody until it is a string.
+text_room(out: *StrBuilder, more: usize, at: Span) -> Result[unit, Signal] = room_for(out.len + more, at)
+
+// Whether running out of memory has ended this program: the limit was the host's, and it was reached.
+// `guarded` in `execute.sysl` lets nothing catch it, and it stays so for as long as the VM does.
+memory_gone() -> bool
+    val v = current()
+
+    v.payload_capped && v.heap_exhausted && !v.walk_spent
+end memory_gone
+
+// Whether something no builtin can report has to end the program at the next place that can.
+must_stop() -> bool
+    val v = current()
+
+    v.heap_exhausted && (v.payload_capped || v.walk_spent)
+end must_stop
+
+// What the flag a statement boundary reads was raised for. **Two things raise it**: a heap with
+// nothing left, and a pattern that went deeper into a value than the native stack allows -- a match
+// answers yes or no and has no way to say neither (`match_walk`). The second is an ordinary fault and
+// takes the flag down; the first leaves it standing.
+@noinline
+stop_fault(v: *Vm, at: Span) -> Signal
+    if !v.walk_spent then return out_of_memory(at)
+
+    v.walk_spent = false
+    v.heap_exhausted = false
+    value_too_deep(at, "match against a pattern")
+end stop_fault
 
 // -- the objects --------------------------------------------------------------------------------
 
@@ -490,7 +624,12 @@ end reserve_spares
 // **The VM is a parameter and not asked for here**, for `charge_on`'s reason: the caller has already
 // read it to find the reserve it passes, so asking again would be a second thread-local lookup on
 // every allocation the interpreter makes.
+//
+// **Where the limit bounds payload it is read here as well as at the statement boundary**, one
+// builtin being able to make a million cells between two statements.
 alloc_or_collect(v: *Vm, size: usize, kind: *gc.Kind, spare: *u8) -> *u8
+    if v.payload_capped then within_limit(v)
+
     var p = gc.alloc(&v.heap, size, kind)
 
     if p != null then return p
@@ -504,6 +643,16 @@ alloc_or_collect(v: *Vm, size: usize, kind: *gc.Kind, spare: *u8) -> *u8
     v.heap_exhausted = true
     spare
 end alloc_or_collect
+
+// Collect where what is held is past the limit, and say the heap is full where that did not help.
+// Nothing is collected twice over it: a heap already said to be full stays so.
+private within_limit(v: *Vm)
+    if v.heap_exhausted || gc.live_size(&v.heap) + v.payload <= v.heap_limit then return
+
+    collect_now()
+
+    if gc.live_size(&v.heap) + v.payload > v.heap_limit then v.heap_exhausted = true
+end within_limit
 
 // The same, over storage `sh.sysl.gc` has NOT cleared.
 //
@@ -714,7 +863,9 @@ new_env(parent: *EnvObj) -> *EnvObj
 
     o.names = map()
     o.mutable = map()
-    o.parent = parent
+    // A full heap hands out the one reserve again, and a scope that was its own parent would have no
+    // end to look a name up past.
+    o.parent = if parent == o then null else parent
     o
 
 // -- growing a payload ----------------------------------------------------------------------------
@@ -728,10 +879,16 @@ new_env(parent: *EnvObj) -> *EnvObj
 // **`pop`, `remove`, `truncate` and `clear` are NOT here and need nothing**, a `Buf` keeping its
 // storage when its count falls -- so a program that empties a buffer is still holding what it grew,
 // and saying otherwise would report pages that are still committed as free.
+//
+// **A growth the limit has no room for does not happen**: the value is dropped and the heap is said to
+// be full, which stops the program at its next statement. A builtin that can say so sooner asks
+// `room_for` before it begins; this is what bounds the ones that cannot.
 
 // Append to a slate array.
 array_push(o: *ArrayObj, v: Value)
     val was = o.items.cap()
+
+    if o.items.len() == was && !grows(o, v, was) then return
 
     o.items.push(v)
     charge((o.items.cap() - was) * sizeof(Value))
@@ -740,19 +897,58 @@ array_push(o: *ArrayObj, v: Value)
 array_insert(o: *ArrayObj, i: usize, v: Value)
     val was = o.items.cap()
 
+    if o.items.len() == was && !grows(o, v, was) then return
+
     o.items.insert(i, v)
     charge((o.items.cap() - was) * sizeof(Value))
+
+// Whether an array may double. **Both are held across the asking**, which may collect.
+@noinline
+private grows(o: *ArrayObj, v: Value, cap: usize) -> bool
+    val more = cap * sizeof(Value)
+
+    if more < AskFrom then return true
+
+    val mark = root_mark()
+
+    hold(Array(o))
+    hold(v)
+
+    val fits = has_room(more)
+
+    release(mark)
+    fits
+end grows
 
 // Append one byte to a byte buffer.
 bytes_push(o: *BytesObj, b: u8)
     val was = o.data.cap()
 
+    if o.data.len() == was && !bytes_grow(o, was) then return
+
     o.data.push(b)
     charge(o.data.cap() - was)
+
+// Whether a byte buffer may take `more` bytes, held across the asking as an array is.
+@noinline
+private bytes_grow(o: *BytesObj, more: usize) -> bool
+    if more < AskFrom then return true
+
+    val mark = root_mark()
+
+    hold(Bytes(o))
+
+    val fits = has_room(more)
+
+    release(mark)
+    fits
+end bytes_grow
 
 // Append a run of bytes to a byte buffer.
 bytes_extend(o: *BytesObj, bs: []const u8)
     val was = o.data.cap()
+
+    if o.data.len() + bs.len > was && !bytes_grow(o, o.data.len() + bs.len) then return
 
     o.data.extend(bs)
     charge(o.data.cap() - was)
