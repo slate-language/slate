@@ -354,7 +354,9 @@ Here a short sleep stands in for the `poll`.
   brackets or blocks, and values nested in values are each refused with a line to look at, and the
   handle goes on working. An ordinary call that calls itself stops 10,000 deep.
 - **A thread that calls slate needs 512 KiB of stack**, which is what macOS gives a secondary thread.
-  About 150 levels of nested source fit in that, whatever the thread's real size.
+  An embedded program may nest its source about 120 levels, however large the thread's stack is: a
+  bracket is one level and a block or a lambda two, and each operator in one long `a + b + …` and each
+  `elif` in one ladder is a level as well.
 - **One call at a time on a handle.** Each call enters the handle's interpreter and leaves it, so two
   threads may each drive a handle of their own, but calls on ONE handle from several threads at once
   are not allowed — serialise them in C.
