@@ -1,0 +1,617 @@
+module dev.slatelang.slate
+@tests
+
+import sh.sysl.libuv
+import sysl.buf.{Buf, buf}
+import sysl.raw.ptr_cast
+import sysl.sync.Atomic
+import sysl.text.{Search, cstring, from_utf8_unchecked}
+
+// A host stopping a run: a step limit, a cancel from another thread, what the last call came to, and
+// what a stop leaves on the handle (`embed_stop.sysl`).
+//
+// **Every test here is about a program that never ends, so every one runs under a watchdog**: where a
+// stop does not stop it, the watchdog ends the process with a sentence naming this file, and the suite
+// reads a failure where it would have read nothing for ever. None of the helpers is `private`, the
+// tests of what a builtin is charged (`tests_embed_work.sysl`) using them too.
+
+// How long anything here may take, which is a hundred times what the slowest of them does.
+const WatchedFor: usize = 60000
+
+struct Watching
+    over: Atomic[u32]
+
+// Run `go` with a thread beside it that ends the process if it has not finished in time.
+watched[T](go: () -> T) -> T
+    val w: &sync Watching = Watching(Atomic(0u32))
+    val t = libuv.thread(() -> watch_over(w)).expect("the watchdog started")
+    val answer = go()
+
+    w.over.store(1u32)
+    t.join().expect("the watchdog ended")
+    answer
+end watched
+
+private watch_over(w: &sync Watching)
+    var waited: usize = 0
+
+    while w.over.load() == 0u32
+        if waited > WatchedFor
+            println("panic: a run its host stopped went on running (tests_embed_stop.sysl)")
+            exit(1)
+
+        libuv.sleep(2)
+        waited += 2
+end watch_over
+
+said_by(h: *Embedded) -> string = from_utf8_unchecked(embed_error(h)[0..<embed_error_len(h)]).copy()
+
+// What the session's `name` holds, as a whole number.
+held_int(h: *Embedded, name: string) -> long
+    val c = cstring(name)
+    val v = embed_global(h, c.ptr, c.len)
+    val n = embed_to_int(h, v)
+
+    embed_release(h, v)
+    n
+end held_int
+
+// Call the session's function `name` with nothing, answering the status.
+called_by_name(h: *Embedded, name: string) -> i32
+    val c = cstring(name)
+    val f = embed_global(h, c.ptr, c.len)
+    val code = embed_call(h, f, null, 0, null)
+
+    embed_release(h, f)
+    code
+end called_by_name
+
+// A program that never ends, under a limit, in a handle of its own: it is stopped by the limit, the
+// diagnostic points at a line, and the handle goes on to run another that uses what was there before.
+stopped_by_limit(program: string, limit: u64 = 50000)
+    watched(() ->
+        val h = embed_new(0)
+
+        assert_eq(handed(h, "val before = 41\nafter() = before + 1"), 0)
+        embed_set_step_limit(h, limit)
+
+        val code = handed(h, program)
+        val said = said_by(h)
+
+        assert_eq(embed_outcome(h), OutcomeStepLimit, s"${program}\n${said}")
+        assert_eq(code, 1, program)
+        assert(said.contains(s"stopped after ${limit} steps"), said)
+        assert(said.contains("host.sl:"), s"and says where: ${said}")
+
+        assert_eq(handed(h, "val now = after()"), 0, said_by(h))
+        assert_eq(embed_outcome(h), OutcomeFinished)
+        assert_eq(held_int(h, "now"), 42)
+        embed_free(h))
+end stopped_by_limit
+
+// -- where a limit stops a program -----------------------------------------------------------------
+
+private const Counting: string = "var n = 0\nfor i in 0..1000000000\n    val s = [i, \"x\" + string(i)]\n    n += s.length"
+
+// How far a program got before the limit stopped it, and what was said.
+private how_far(heap: usize, first: string) -> (long, string)
+    val h = embed_new(heap)
+
+    assert_eq(handed(h, first), 0)
+    embed_set_step_limit(h, 30000)
+    assert_eq(handed(h, Counting), 1)
+
+    val at = (held_int(h, "n"), said_by(h))
+
+    embed_free(h)
+    at
+end how_far
+
+// **The second handle has a heap a quarter the size, holding something already**, so its collections
+// fall in different places and its values stand at different addresses; neither may move the stop.
+@test
+THE_SAME_PROGRAM_UNDER_THE_SAME_LIMIT_STOPS_AT_THE_SAME_PLACE_ON_ANY_HANDLE() = watched(() ->
+    val one = how_far(0, "val x = 1")
+    val two = how_far(8388608, "val held = array(0..<20000).map(string)")
+    val again = how_far(0, "val x = 1")
+
+    assert(one.0 > 0, "it ran for a while")
+    assert_eq(two.0, one.0)
+    assert_eq(two.1, one.1)
+    assert_eq(again.0, one.0)
+    assert_eq(again.1, one.1))
+
+private const Short: string = "f(n) = if n < 2 then n else f(n - 1) + f(n - 2)\nval r = f(10)\nval q = [3, 1, 2].sorted().map(x -> x * 2)"
+
+private finishes_in(limit: u64) -> bool
+    val h = embed_new(0)
+
+    embed_set_step_limit(h, limit)
+
+    val code = handed(h, Short)
+    val how = embed_outcome(h)
+
+    embed_free(h)
+    assert_eq(how, if code == 0 then OutcomeFinished else OutcomeStepLimit)
+    code == 0
+end finishes_in
+
+// The least limit a program finishes under is one number, which is the claim that the count is exact:
+// one less stops it, and it is the same number the second time it is looked for.
+@test
+A_PROGRAM_FINISHES_UNDER_EXACTLY_THE_STEPS_IT_TAKES() = watched(() ->
+    val needed = least_steps()
+
+    assert(needed > 100 && needed < 5000, s"it took ${needed}")
+    assert_eq(least_steps(), needed)
+    assert(finishes_in(needed))
+    assert(!finishes_in(needed - 1)))
+
+private least_steps() -> u64
+    var low: u64 = 1
+    var high: u64 = 20000
+
+    assert(finishes_in(high))
+
+    while low < high
+        val middle = (low + high) / 2
+
+        if finishes_in(middle) then high = middle else low = middle + 1
+
+    low
+end least_steps
+
+// The limit is a budget for each call and not for the handle's whole life.
+@test
+EVERY_CALL_IS_GIVEN_THE_WHOLE_LIMIT_AGAIN() = watched(() ->
+    val h = embed_new(0)
+
+    assert_eq(handed(h, "work() =\n    for i in 0..<600\n        i\n    1"), 0)
+    embed_set_step_limit(h, 1000)
+
+    for _ in 0..<20
+        assert_eq(called_by_name(h, "work"), 0, said_by(h))
+
+    embed_free(h))
+
+@test
+A_HANDLE_NOBODY_LIMITS_RUNS_FOR_AS_LONG_AS_IT_LIKES() = watched(() ->
+    val h = embed_new(0)
+
+    assert_eq(handed(h, "var n = 0\nwhile n < 3000000\n    n += 1"), 0)
+    assert_eq(embed_outcome(h), OutcomeFinished)
+
+    // And zero puts a limit back to none.
+    embed_set_step_limit(h, 10)
+    assert_eq(handed(h, "var m = 0\nwhile m < 3000000\n    m += 1"), 1)
+    embed_set_step_limit(h, 0)
+    assert_eq(handed(h, "var k = 0\nwhile k < 3000000\n    k += 1"), 0)
+    assert_eq(held_int(h, "k"), 3000000)
+    embed_free(h))
+
+// -- every way a program goes on for ever ------------------------------------------------------------
+
+@test
+A_while_IS_STOPPED() =
+    stopped_by_limit("while true\n    1")
+
+@test
+A_while_IN_A_FUNCTION_WHOSE_HEAD_IS_ONE_INSTRUCTION_IS_STOPPED() =
+    stopped_by_limit("spin() =\n    var i = 0\n    while i < 1000000000000\n        i += 1\nspin()")
+
+@test
+A_while_OVER_A_TOP_LEVEL_NAME_IS_STOPPED() =
+    stopped_by_limit("var i = 0\nwhile i < 1000000000000\n    i += 1")
+
+@test
+A_for_OVER_A_RANGE_IS_STOPPED() =
+    stopped_by_limit("var t = 0\nfor i in 0..1000000000000\n    t += i")
+
+@test
+A_RECURSION_THAT_NEVER_GETS_DEEP_IS_STOPPED() =
+    stopped_by_limit("f(n) = if n == 0 then 0 else f(n - 1) + f(n - 1)\nf(60)")
+
+@test
+A_GENERATOR_THAT_NEVER_ENDS_IS_STOPPED() =
+    stopped_by_limit("ones() =\n    while true\n        yield 1\nvar t = 0\nfor x in ones()\n    t += x")
+
+@test
+A_GENERATOR_POURED_INTO_AN_ARRAY_IS_STOPPED() =
+    stopped_by_limit("ones() =\n    while true\n        yield 1\nval all = [...ones()]")
+
+@test
+AN_async_FUNCTION_THAT_NEVER_ENDS_IS_STOPPED() =
+    stopped_by_limit("async f(n) = n\nasync main()\n    while true\n        await f(1)\nmain()")
+
+@test
+TWO_async_FUNCTIONS_CALLING_EACH_OTHER_FOR_EVER_ARE_STOPPED() =
+    stopped_by_limit("async f(n)\n    await resolve(n)\n    f(n + 1)\nf(0)")
+
+@test
+A_TIMER_THAT_ARMS_ITSELF_AGAIN_IS_STOPPED() =
+    stopped_by_limit("again() = setTimeout(again, 0)\nagain()", 500)
+
+@test
+A_TIMER_THAT_REPEATS_IS_STOPPED() =
+    stopped_by_limit("var n = 0\nsetInterval(() -> n += 1, 0)", 500)
+
+@test
+A_CALLBACK_THAT_NEVER_ENDS_IS_STOPPED() =
+    stopped_by_limit("[2, 1].sorted((a, b) ->\n    while true\n        1\n    0)")
+
+// -- what a program may try ------------------------------------------------------------------------
+
+@test
+A_catch_IN_A_LOOP_CANNOT_HAVE_THE_STOP() =
+    stopped_by_limit("spin() =\n    while true\n        1\nvar caught = 0\nwhile true\n    try spin() catch e -> caught += 1")
+
+@test
+NOR_CAN_assertFaults() =
+    stopped_by_limit("spin() =\n    while true\n        1\nwhile true\n    assertFaults(spin)")
+
+@test
+NOR_CAN_A_PROMISE_SOMEBODY_WATCHES() =
+    stopped_by_limit("async spin()\n    while true\n        1\nasync main()\n    while true\n        await allSettled([spin()])\nmain()")
+
+@test
+A_toString_THAT_NEVER_ENDS_IS_STOPPED() =
+    stopped_by_limit("class A\n    var n\n    toString(self) =\n        while true\n            1\nprint(A(1))")
+
+@test
+A_release_THAT_NEVER_ENDS_IS_STOPPED() =
+    stopped_by_limit("spin() =\n    while true\n        1\nf() =\n    using a = { dispose: spin }\n    1\nf()")
+
+@test
+AN_equals_THAT_NEVER_ENDS_IS_STOPPED() =
+    stopped_by_limit("class A\n    var n\n    equals(self, other) =\n        while true\n            1\nA(1) == A(2)")
+
+// **A release is the program's own code**, and a program being stopped is given no more of it to run.
+@test
+A_using_BLOCKS_RELEASE_IS_NOT_RUN_BY_A_STOP() = watched(() ->
+    val h = embed_new(0)
+
+    embed_set_step_limit(h, 5000)
+    assert_eq(handed(h, "var released = 0\nval r = { dispose: () -> released += 1 }\nf() =\n    using a = r\n    while true\n        1\nf()"), 1)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+    assert_eq(held_int(h, "released"), 0)
+    embed_free(h))
+
+// -- a cancel ----------------------------------------------------------------------------------------
+
+private cancel_soon(h: *Embedded, after: u32)
+    libuv.sleep(after)
+    embed_cancel(h)
+
+// Run a program in a handle while another thread cancels it a moment later, answering how long that
+// took in milliseconds.
+private cancelled(h: *Embedded, program: string) -> u64
+    val t = libuv.thread(() -> cancel_soon(h, 60)).expect("the thread started")
+    val began = libuv.hrtime()
+    val code = handed(h, program)
+    val took = (libuv.hrtime() - began) / 1000000
+
+    t.join().expect("the thread ended")
+    assert_eq(code, 1, program)
+    assert_eq(embed_outcome(h), OutcomeCancelled, said_by(h))
+    assert(said_by(h).contains("cancelled by its host"), said_by(h))
+    took
+end cancelled
+
+// The handle runs the next program, and the cancel is spent.
+private good_after(h: *Embedded)
+    assert_eq(handed(h, "val good = 7"), 0, said_by(h))
+    assert_eq(embed_outcome(h), OutcomeFinished)
+    assert_eq(held_int(h, "good"), 7)
+
+@test
+A_CANCEL_FROM_ANOTHER_THREAD_STOPS_A_BUSY_LOOP() = watched(() ->
+    val h = embed_new(0)
+
+    cancelled(h, "var n = 0\nwhile true\n    n += 1")
+    assert(said_by(h).contains("host.sl:"), said_by(h))
+    good_after(h)
+    embed_free(h))
+
+@test
+A_CANCEL_WAKES_A_PROGRAM_ASLEEP_FOR_AN_HOUR() = watched(() ->
+    val h = embed_new(0)
+    val took = cancelled(h, "await sleep(3600000)")
+
+    assert(took < 20000, s"it took ${took}ms")
+    assert(said_by(h).contains("host.sl:1:"), s"and points at the wait: ${said_by(h)}")
+    good_after(h)
+    embed_free(h))
+
+@test
+A_CANCEL_WAKES_A_DRAIN_WAITING_FOR_A_TIMER_NOBODY_AWAITS() = watched(() ->
+    val h = embed_new(0)
+
+    cancelled(h, "setTimeout(() -> print(1), 3600000)")
+    good_after(h)
+    embed_free(h))
+
+@test
+A_CANCEL_WHILE_NOTHING_RUNS_STOPS_THE_NEXT_CALL_AND_IS_THEN_SPENT() = watched(() ->
+    val h = embed_new(0)
+
+    assert_eq(handed(h, "var ran = 0\ngo() =\n    ran += 1\n    ran"), 0)
+    embed_cancel(h)
+    embed_cancel(h)
+
+    // What the last call came to is not changed by a cancel that has stopped nothing yet.
+    assert_eq(embed_outcome(h), OutcomeFinished)
+    assert_eq(called_by_name(h, "go"), 1)
+    assert_eq(embed_outcome(h), OutcomeCancelled)
+    assert_eq(held_int(h, "ran"), 0, "and not a line of it ran")
+
+    assert_eq(called_by_name(h, "go"), 0, said_by(h))
+    assert_eq(held_int(h, "ran"), 1)
+
+    embed_cancel(h)
+    assert_eq(handed(h, "ran = 100"), 1)
+    assert_eq(held_int(h, "ran"), 1)
+
+    // Reading a value is not a run, so it does not use a cancel up.
+    embed_cancel(h)
+    embed_show_len(h)
+    embed_release(h, embed_int(h, 1))
+    assert_eq(embed_pump(h), -1)
+    assert_eq(embed_outcome(h), OutcomeCancelled)
+    assert_eq(embed_pump(h), 0)
+    good_after(h)
+    embed_free(h))
+
+@test
+AN_ACTOR_IN_A_LOOP_OF_ITS_OWN_IS_ENDED_WITH_THE_RUN_THAT_SPAWNED_IT() = watched(() ->
+    val h = embed_new(0)
+
+    cancelled(h, "import { spawn, ask } from slate:actor\nactor Busy\n    on spin(self) =\n        while true\n            1\nval b = spawn(Busy)\nawait ask(b.spin)")
+    good_after(h)
+    embed_free(h))
+
+// An actor may not outrun the limit of the run that spawned it: it dies of it, and the question it
+// was asked is rejected.
+@test
+AN_ACTOR_IS_HELD_TO_THE_LIMIT_OF_THE_RUN_THAT_SPAWNED_IT() = watched(() ->
+    val h = embed_new(0)
+
+    embed_set_step_limit(h, 20000)
+    assert_eq(handed(h, "import { spawn, ask } from slate:actor\nactor Busy\n    on spin(self) =\n        while true\n            1\nval b = spawn(Busy)\nawait ask(b.spin)"), 1)
+    assert(said_by(h).contains("stopped after 20000 steps"), said_by(h))
+    good_after(h)
+    embed_free(h))
+
+// -- what a stop leaves ------------------------------------------------------------------------------
+
+// What a handle printed, a line to an element.
+private struct Lines
+    lines: Buf[string]
+
+private heard(bytes: *const u8, len: usize, user: *u8)
+    val into: *Lines = ptr_cast(user)
+
+    into.lines.push(from_utf8_unchecked(bytes[0..<len]).copy())
+
+// **The timer, the suspended call and the rejection are all the stopped run's**, and the calls after
+// it wait long enough for each to have been heard from.
+@test
+NOTHING_OF_A_STOPPED_RUN_HAPPENS_LATER() = watched(() ->
+    val h = embed_new(0)
+    val into: &Lines = Lines(buf())
+
+    embed_on_output(h, &heard, ptr_cast(&*into))
+    assert_eq(handed(h, "val kept = [1, 2]\nnaturals() =\n    var i = 0\n    while true\n        yield i\n        i += 1\nval g = naturals()\nprint(g.next().value, g.next().value)"), 0)
+    embed_set_step_limit(h, 20000)
+    assert_eq(handed(h, "setTimeout(() -> print(\"timer\"), 5)\nasync late()\n    await sleep(5)\n    print(\"late\")\nlate()\nreject(\"nobody took this\")\nwhile true\n    1"), 1)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+
+    assert_eq(handed(h, "await sleep(40)\nkept.push(3)\nprint(kept, g.next().value)"), 0, said_by(h))
+    assert_eq(embed_error_len(h), 0usize)
+    assert_eq(into.lines.len(), 2usize)
+    assert_eq(into.lines[0], "0 1")
+    assert_eq(into.lines[1], "[1, 2, 3] 2")
+    assert_eq(embed_pump(h), 0)
+    embed_free(h))
+
+// A promise from before the stop has no memory of the call that was waiting on it.
+@test
+A_PROMISE_A_STOPPED_CALL_WAITED_ON_SETTLES_TO_NOBODY() = watched(() ->
+    val h = embed_new(0)
+    val into: &Lines = Lines(buf())
+
+    embed_on_output(h, &heard, ptr_cast(&*into))
+    assert_eq(handed(h, "val p = promise()\nasync wait()\n    print(\"got\", await p)"), 0, said_by(h))
+    embed_set_step_limit(h, 20000)
+    assert_eq(handed(h, "wait()\nwhile true\n    1"), 1)
+    assert_eq(handed(h, "async other()\n    await sleep(5)\n    print(\"other\")\nother()\nfulfil(p, 1)\nawait sleep(20)"), 0, said_by(h))
+    assert_eq(into.lines.len(), 1usize)
+    assert_eq(into.lines[0], "other")
+    embed_free(h))
+
+@test
+A_HANDLE_STOPPED_A_HUNDRED_TIMES_IS_AS_GOOD_AS_NEW() = watched(() ->
+    val h = embed_new(0)
+
+    embed_set_step_limit(h, 3000)
+
+    for _ in 0..<100
+        assert_eq(handed(h, "async f()\n    await sleep(1000)\nf()\nsetInterval(f, 1000)\n[1].map(x ->\n    while true\n        1)"), 1)
+        assert_eq(embed_outcome(h), OutcomeStepLimit)
+
+    assert_eq(h.vm.parked.len(), 1usize, "the places of dropped calls are used again")
+    assert_eq(root_count(h), held_roots(), "and nothing is left rooted")
+    good_after(h)
+    embed_free(h))
+
+private root_count(h: *Embedded) -> usize = h.vm.root_values.len()
+
+// What a handle that has only begun its session holds.
+private held_roots() -> usize
+    val h = embed_new(0)
+
+    assert_eq(handed(h, "1"), 0)
+
+    val n = root_count(h)
+
+    embed_free(h)
+    n
+end held_roots
+
+// -- a host's own functions, and a host's own loop -------------------------------------------------
+
+private registered(h: *Embedded, name: string, f: HostCall)
+    val c = cstring(name)
+
+    assert_eq(embed_register(h, c.ptr, c.len, f, null), 0)
+
+// Back into slate, answering the status of the call.
+private host_again(h: *Embedded, argv: *u64, argc: usize, user: *u8) -> u64 = embed_int(h, long(called_by_name(h, "inner")))
+
+private host_cancels(h: *Embedded, argv: *u64, argc: usize, user: *u8) -> u64
+    embed_cancel(h)
+    0
+
+// `inner` takes a few hundred steps, and `again()` hands it no budget of its own: were it given one,
+// the loop round it would take thirty thousand steps' worth and still be under the limit.
+@test
+A_CALL_FROM_INSIDE_A_HOST_FUNCTION_SPENDS_THE_RUN_IT_IS_INSIDE() = watched(() ->
+    val h = embed_new(0)
+
+    registered(h, "again", &host_again)
+    assert_eq(handed(h, "var turns = 0\ninner() =\n    for i in 0..<300\n        i\n    0"), 0)
+    embed_set_step_limit(h, 3000)
+    assert_eq(handed(h, "for i in 0..<100\n    turns += 1\n    again()"), 1)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+    assert(held_int(h, "turns") < 11, s"it got ${held_int(h, "turns")} turns in")
+    good_after(h)
+    embed_free(h))
+
+// The limit is reached INSIDE the inner call, whose host function is told so and carries on; the run
+// around it is stopped all the same.
+@test
+A_HOST_FUNCTION_CANNOT_SWALLOW_A_STOP_EITHER() = watched(() ->
+    val h = embed_new(0)
+
+    registered(h, "again", &host_again)
+    embed_set_step_limit(h, 3000)
+    assert_eq(handed(h, "inner() =\n    while true\n        1\nvar after = 0\nwhile true\n    again()\n    after += 1"), 1)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+    assert_eq(held_int(h, "after"), 0)
+    embed_free(h))
+
+@test
+A_HOST_FUNCTION_MAY_CANCEL_THE_RUN_IT_IS_CALLED_FROM() = watched(() ->
+    val h = embed_new(0)
+
+    registered(h, "halt", &host_cancels)
+    assert_eq(handed(h, "halt()\nwhile true\n    1"), 1)
+    assert_eq(embed_outcome(h), OutcomeCancelled)
+    good_after(h)
+    embed_free(h))
+
+@test
+A_PUMP_AND_A_RUN_UNTIL_IDLE_ARE_HELD_TO_THE_LIMIT() = watched(() ->
+    val h = embed_new(0)
+
+    embed_set_manual_loop(h, 1)
+    embed_set_step_limit(h, 2000)
+    assert_eq(handed(h, "setTimeout(() ->\n    while true\n        1\n, 0)"), 0, said_by(h))
+
+    var code = 1
+
+    while code == 1
+        code = embed_pump(h)
+
+    assert_eq(code, -1)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+    assert_eq(embed_pump(h), 0, "and nothing is left of it")
+
+    assert_eq(handed(h, "again() = setTimeout(again, 0)\nagain()"), 0)
+    assert_eq(embed_run_until_idle(h), -1)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+    assert_eq(embed_run_until_idle(h), 0)
+    assert_eq(embed_outcome(h), OutcomeFinished)
+    embed_free(h))
+
+@test
+A_CANCEL_WAKES_slate_run_until_idle() = watched(() ->
+    val h = embed_new(0)
+
+    embed_set_manual_loop(h, 1)
+    assert_eq(handed(h, "setTimeout(() -> print(1), 3600000)"), 0)
+
+    val t = libuv.thread(() -> cancel_soon(h, 60)).expect("the thread started")
+
+    assert_eq(embed_run_until_idle(h), -1)
+    assert_eq(embed_outcome(h), OutcomeCancelled)
+    t.join().expect("the thread ended")
+    embed_free(h))
+
+// What wakes a loop for a cancel is on every handle's loop, and is not work the host is told of.
+@test
+A_HANDLE_NOBODY_CANCELS_HAS_AN_IDLE_LOOP() = watched(() ->
+    val h = embed_new(0)
+
+    embed_set_manual_loop(h, 1)
+    assert_eq(embed_loop_timeout(h), 0)
+    assert_eq(embed_pump(h), 0)
+    assert_eq(embed_run_until_idle(h), 0)
+    assert_eq(handed(h, "setTimeout(() -> 1, 3600000)"), 0)
+    assert(embed_loop_timeout(h) > 3500000, s"${embed_loop_timeout(h)}")
+    assert_eq(embed_pump(h), 1)
+    embed_free(h))
+
+// -- what the last call came to ----------------------------------------------------------------------
+
+@test
+THE_OUTCOME_SAYS_HOW_THE_LAST_CALL_ENDED() = watched(() ->
+    val h = embed_new(0)
+
+    assert_eq(embed_outcome(h), OutcomeFinished, "before there has been one")
+    assert_eq(handed(h, "nope("), 1)
+    assert_eq(embed_outcome(h), OutcomeFailed, "refused")
+    assert_eq(handed(h, "throw \"no\""), 1)
+    assert_eq(embed_outcome(h), OutcomeFailed, "faulted")
+    assert_eq(handed(h, "import { exit } from slate:process\nleave() = exit(1)\nexit(0)"), 0)
+    assert_eq(embed_outcome(h), OutcomeExited)
+
+    // `exit(1)` and a program that failed answer one status, and this is what tells them apart.
+    assert_eq(handed(h, "import { exit } from slate:process\nexit(1)"), 1)
+    assert_eq(embed_outcome(h), OutcomeExited)
+    assert_eq(embed_error_len(h), 0usize)
+    assert_eq(called_by_name(h, "leave"), 1)
+    assert_eq(embed_outcome(h), OutcomeExited)
+    assert(said_by(h).contains("ended this call"), said_by(h))
+    assert(!said_by(h).contains("test"), said_by(h))
+
+    assert_eq(handed(h, "1"), 0)
+    assert_eq(embed_outcome(h), OutcomeFinished)
+    embed_free(h))
+
+@test
+RUNNING_OUT_OF_MEMORY_IS_AN_OUTCOME_OF_ITS_OWN_AND_SPENDS_THE_HANDLE() = watched(() ->
+    val h = embed_new(4194304)
+
+    assert_eq(handed(h, "val all = []\nwhile true\n    all.push(string(all.length) + \" and some more\")"), 1)
+    assert_eq(embed_outcome(h), OutcomeOutOfMemory, said_by(h))
+    assert(said_by(h).contains("host.sl:"), said_by(h))
+    assert_eq(handed(h, "val x = 1"), 1)
+    assert_eq(embed_outcome(h), OutcomeOutOfMemory)
+    embed_free(h))
+
+// `slate_show` runs a program's `toString`, so it is held to the limit as well, and says nothing of it.
+@test
+SHOWING_A_VALUE_WHOSE_toString_NEVER_ENDS_COMES_BACK() = watched(() ->
+    val h = embed_new(0)
+
+    assert_eq(handed(h, "class A\n    var n\n    toString(self) =\n        while true\n            1\nval a = A(1)"), 0)
+    embed_set_step_limit(h, 5000)
+
+    val c = cstring("a")
+    val v = embed_global(h, c.ptr, c.len)
+
+    embed_show(h, v)
+    embed_release(h, v)
+    assert_eq(embed_outcome(h), OutcomeFinished, "the last call is still the last call")
+    good_after(h)
+    embed_free(h))

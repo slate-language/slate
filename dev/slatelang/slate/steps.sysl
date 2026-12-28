@@ -1,0 +1,186 @@
+module dev.slatelang.slate
+
+import sh.sysl.libuv
+import sh.sysl.parsing.*
+import sysl.sync.Atomic
+
+// How a host stops a run: a count of the steps a program has taken, and the flag another thread
+// raises. `embed_stop.sysl` is what C calls; this is what the machine asks.
+//
+// **One counter answers for everything.** `fuel` is taken down at each safe point (`Tick`, and the two
+// loop heads that carry one), at each call, and by each builtin in front of work that grows with what
+// it was given. Below zero the machine asks `refuel`, which is where a step limit, a cancel, a heap
+// with nothing left and a pattern too deep for the stack are all found -- so a statement pays one
+// subtraction and one test for the four of them together.
+//
+// **The counter is refilled a slice at a time**, limit or no limit, so a flag another thread raises is
+// read at least once in `Slice` steps and never by the statement that did not need to.
+//
+// **A stop is `Signal.Quit`**, which passes every `catch`, every `using` and every promise as `exit`
+// does. `stopping` is what tells the two apart, and it stays set until the host's call has ended: a
+// signal swallowed on its way out is raised again by the next step anything takes.
+
+// Why the machine is ending a run nobody's program asked to end.
+enum Stopping
+    NotStopping
+    StepsSpent
+    CancelAsked
+
+// How many steps are taken between two looks at the cancel flag.
+const Slice: long = 4096
+
+// The most one piece of work is charged, which is past any limit worth setting and far short of what
+// would carry the counter round.
+private const MostWork: long = 1099511627776
+
+struct Steps
+    // What is left of this slice. Below zero, `refuel` is owed a call.
+    fuel: long
+
+    // What is left of the run's limit past this slice. Meaningless where `limit` is zero.
+    later: long
+
+    // The limit of the run being made, and the one the next run will be given. Zero is none.
+    limit: long
+    next_limit: long
+
+    // Why the run is being ended, and the place it had reached: `src` numbers the unit's sources.
+    stopping: Stopping
+    at: Span
+    src: usize
+
+    // Whether there is a place at all, a run stopped before its first step having none.
+    placed: bool
+
+    // Whether the run ended by calling `exit`.
+    exited: bool
+
+    // How the last run ended (`embed_stop.sysl`).
+    outcome: i32
+
+    // **The one field another thread writes**, and the waker beside it is the one it reads: a waker is
+    // an address, written before the handle reaches the host and never again.
+    cancel: Atomic[u32]
+    wake: Option[libuv.Waker]
+
+    // What the waker wakes. It is not counted by the loop, so it keeps no program alive.
+    bell: Option[&libuv.Async]
+
+new_steps() -> Steps = Steps(0, 0, 0, 0, NotStopping, point(0), 0, false, false, 0, Atomic(0u32), None, None)
+
+// Take one step, answering whether the counter still has one to give. **A caller told `false` asks
+// `refuel`**, and nothing else follows from it.
+@inline
+stepped(v: *Vm) -> bool
+    v.steps.fuel -= 1
+    v.steps.fuel >= 0
+
+// Find out why the counter has run down: fill it again, or answer the signal that ends the run.
+@noinline
+refuel(v: *Vm, at: Span) -> Result[unit, Signal]
+    val s = &v.steps
+
+    if s.stopping != NotStopping || v.heap_exhausted
+        trip(v)
+        return Err(stop_fault(v, at))
+
+    if s.cancel.load() != 0u32
+        stop_run(v, CancelAsked, at, v.current_source, true)
+        return Err(stop_signal(v))
+
+    if s.limit != 0 && s.fuel + s.later < 0
+        stop_run(v, StepsSpent, at, v.current_source, true)
+        return Err(stop_signal(v))
+
+    fill_steps(v)
+    Ok(())
+end refuel
+
+// Give the counter its next slice, out of what is left of the limit where there is one.
+fill_steps(v: *Vm)
+    val s = &v.steps
+    val left = if s.limit == 0 then Slice else s.fuel + s.later
+
+    s.fuel = if left < Slice then left else Slice
+    s.later = left - s.fuel
+end fill_steps
+
+// Make the next step ask `refuel`, losing none of the count.
+trip(v: *Vm)
+    v.steps.later += v.steps.fuel
+    v.steps.fuel = 0
+
+// Say the heap has nothing left, which the next step reports against a line.
+heap_is_full(v: *Vm)
+    v.heap_exhausted = true
+    trip(v)
+
+// Charge `n` steps for work about to be done, or answer the signal that ends the run.
+work_on(v: *Vm, n: usize, at: Span) -> Result[unit, Signal]
+    tire(v, n)
+
+    if v.steps.fuel >= 0 then Ok(()) else refuel(v, at)
+
+work(n: usize, at: Span) -> Result[unit, Signal] = if n == 0 then Ok(()) else work_on(current(), n, at)
+
+// The same for work with nowhere to report from: the next step finds out. A walk that could go on for
+// ever asks `must_stop` as well.
+tire(v: *Vm, n: usize)
+    v.steps.fuel -= if n > usize(MostWork) then MostWork else long(n)
+
+// End the run at the next thing it does. **The loop's fault is filled in too**, which is what every
+// drain reads between two turns, so a run stopped inside a callback nobody is waiting for ends all the
+// same.
+private stop_run(v: *Vm, why: Stopping, at: Span, src: usize, placed: bool)
+    v.steps.stopping = why
+    v.steps.at = at
+    v.steps.src = src
+    v.steps.placed = placed
+    trip(v)
+    v.loop_fault = Some(stop_signal(v))
+end stop_run
+
+stop_signal(v: *Vm) -> Signal = Quit(raised(v.steps.at, v.steps.src, ""), 1)
+
+// What is said of a stopped run.
+stop_sentence(v: *Vm) -> string = v.steps.stopping match
+    StepsSpent -> s"this program was stopped after ${v.steps.limit} steps, which is as many as its host allows"
+    _ -> "this program was cancelled by its host"
+
+// Whether the run is being ended, asked between two turns of the loop, where no step is being taken:
+// a cancel that arrived while the loop was waiting is found here.
+halted(v: *Vm) -> bool
+    if v.steps.stopping != NotStopping then return true
+    if v.steps.cancel.load() == 0u32 then return false
+
+    waiting_at(v) match
+        Some(f) -> stop_run(v, CancelAsked, f.code.ins[f.pc - 1].at, f.source, true)
+        None -> stop_run(v, CancelAsked, point(0), 0, false)
+
+    true
+end halted
+
+// Where a program waiting on its loop is waiting: the last call set aside at an `await`.
+private waiting_at(v: *Vm) -> Option[Frame]
+    var found: Option[Frame] = None
+
+    for i in 0..<v.parked.len()
+        val m = v.parked[i]
+
+        if m.live && m.promise != null && m.frames.len() > 0
+            val f = m.frames[m.frames.len() - 1]
+
+            if f.pc > 0 then found = Some(f)
+
+    found
+end waiting_at
+
+// Begin a run with the limit the host last asked for. The first step fills the counter.
+begin_steps(v: *Vm)
+    val s = &v.steps
+
+    s.limit = s.next_limit
+    s.later = s.limit
+    s.fuel = 0
+    s.exited = false
+end begin_steps

@@ -1,0 +1,250 @@
+module dev.slatelang.slate
+
+import sh.sysl.kairos.NoWait
+import sh.sysl.libuv
+import sysl.buf.Buf
+
+// The C surface for a host that will not wait for ever: a limit on how many steps a run may take, a
+// cancel another thread may send, and how the last call ended.
+//
+// **A script cannot catch either stop.** What ends the run is the signal `exit` ends it with
+// (`steps.sysl`), which no `catch`, no `using` and no promise takes, and it is raised again by the next
+// step of anything that swallowed it. A `using` block's release is not run on the way out: it is the
+// program's own code, and a program that is being stopped is given no more of it to run.
+//
+// **The handle is as good afterwards as it was before**, with every definition an earlier call made and
+// whatever the stopped one had bound -- and nothing of the stopped run left to happen: `put_away` is
+// that list. Running out of memory is not one of these: a handle that has is spent.
+
+// How the last call ended, as `slate_outcome` answers it.
+@export("SLATE_OUTCOME_FINISHED")
+const OutcomeFinished: i32 = 0
+
+@export("SLATE_OUTCOME_FAILED")
+const OutcomeFailed: i32 = 1
+
+@export("SLATE_OUTCOME_EXITED")
+const OutcomeExited: i32 = 2
+
+@export("SLATE_OUTCOME_STEP_LIMIT")
+const OutcomeStepLimit: i32 = 3
+
+@export("SLATE_OUTCOME_CANCELLED")
+const OutcomeCancelled: i32 = 4
+
+@export("SLATE_OUTCOME_OUT_OF_MEMORY")
+const OutcomeOutOfMemory: i32 = 5
+
+// Let each later `slate_eval`, `slate_call`, `slate_pump` and `slate_run_until_idle` on this handle
+// take at most `n` steps; zero is no limit, which is what a handle starts with. A step is one
+// statement, one turn of a loop or one call, and a builtin whose work grows with what it is given
+// takes more in proportion. **The same program under the same limit stops at the same place every
+// time**, on any machine, for one version of slate. A `slate_call` made from inside a host function
+// spends the budget of the run it is inside.
+@export("slate_set_step_limit")
+embed_set_step_limit(h: *Embedded, n: u64)
+    // Past what the counter holds is past anything a program could take.
+    h.vm.steps.next_limit = if n > MostSteps then long(MostSteps) else long(n)
+
+private const MostSteps: u64 = 4611686018427387904
+
+// Stop what this handle is running, or, where it is running nothing, the next thing it is asked to
+// run. **Safe from any thread**, and the one function here that is: it raises a flag and wakes the
+// handle's loop. Cancels do not add up: however many arrive before a run has been stopped by one,
+// they are one. A run that ends by itself first leaves the cancel for the next.
+//
+// **`slate_free` must not run at the same time**, nor before: this is the caller's to keep apart, a
+// cancel reading storage that `slate_free` gives back.
+@export("slate_cancel")
+embed_cancel(h: *Embedded)
+    h.vm.steps.cancel.store(1u32)
+
+    h.vm.steps.wake match
+        Some(w) -> w.send().unwrap_or(())
+        None -> ()
+end embed_cancel
+
+// How the last `slate_eval`, `slate_call`, `slate_pump` or `slate_run_until_idle` on this handle
+// ended: one of the `SLATE_OUTCOME_` numbers, `SLATE_OUTCOME_FINISHED` before there has been one.
+@export("slate_outcome")
+embed_outcome(h: *Embedded) -> i32 = h.vm.steps.outcome
+
+// Give a handle's loop what wakes it for a cancel.
+//
+// **The loop does not count it**, so a handle nobody cancels turns, waits and goes idle as it would
+// without one. A loop that could not make one is a handle whose cancel is seen at its next step, a
+// sleep not being cut short.
+//
+// Not `private`: `embed_new` is the caller, and a test that makes a handle of its own.
+hang_bell(vm: *Vm)
+    libuv.notifier(() -> (), vm.io.on_loop()) match
+        Ok(b) ->
+            b.unref()
+            vm.steps.wake = Some(b.waker())
+            vm.steps.bell = Some(b)
+        Err(_) -> ()
+end hang_bell
+
+// Close it, before the loop it is on is.
+take_bell(vm: *Vm)
+    vm.steps.wake = None
+
+    vm.steps.bell.take() match
+        Some(b) -> b.close()
+        None -> ()
+end take_bell
+
+// What a run came to: the number the C function answers, and what `slate_error` then says.
+struct Turned
+    code: i32
+    said: string
+
+// Do one run on the handle's VM, already entered: within the step limit, stopped by a cancel, and put
+// away where either ended it. `stopped` is what a stopped run answers.
+//
+// **One run inside another is the outer one's**: from inside a host function nothing is begun and
+// nothing is put away, the run standing underneath having both to do.
+//
+// Not `private`: `slate_eval`, `slate_call` and the two that turn the loop each come through it.
+bounded(h: *Embedded, stopped: i32, go: () -> Turned) -> Turned
+    val v = &h.vm
+
+    if h.depth > 0
+        val inner = go()
+
+        v.steps.outcome = came_to(v, inner)
+
+        // An `exit` in there ended that call and not the run around it.
+        v.steps.exited = false
+        return inner
+    end if
+
+    open_session(&h.session)
+
+    val mark = root_mark()
+    val emark = env_mark()
+
+    begin_steps(v)
+
+    var t = if halted(v) then Turned(stopped, "") else go()
+
+    v.steps.outcome = came_to(v, t)
+
+    if v.steps.stopping != NotStopping
+        t = Turned(stopped, if v.steps.placed then said_at(stop_sentence(v), v.steps.at, v.steps.src) else stop_sentence(v))
+        put_away(v, mark, emark)
+
+    t
+end bounded
+
+// `go`, for a call of the host's that is not a run but may still reach a `toString` of the program's:
+// held to the step limit and stopped by a cancel that arrives while it is going, with nothing said of
+// either. **A cancel already waiting is left for the next run**, which is what it was sent to stop.
+//
+// Not `private`: `slate_show` is the caller.
+bounded_quietly(h: *Embedded, go: () -> string) -> string
+    val v = &h.vm
+
+    if h.depth > 0 then return go()
+
+    val mark = root_mark()
+    val emark = env_mark()
+
+    begin_steps(v)
+    fill_steps(v)
+
+    val text = go()
+
+    if v.steps.stopping != NotStopping then put_away(v, mark, emark)
+
+    text
+end bounded_quietly
+
+private came_to(v: *Vm, t: Turned) -> i32
+    if v.steps.stopping == StepsSpent then return OutcomeStepLimit
+    if v.steps.stopping == CancelAsked then return OutcomeCancelled
+    if v.steps.exited then return OutcomeExited
+    if t.said == "" then return OutcomeFinished
+
+    if memory_gone() then OutcomeOutOfMemory else OutcomeFailed
+end came_to
+
+// What the signal that ended a call says to the host. **An `exit` ends the call and is no complaint
+// about a test**, which is what `signal_message` says of one.
+//
+// Not `private`: `embed_values.sysl` and `embed_loop.sysl` are the callers.
+ended_by(sig: Signal) -> string
+    val v = current()
+
+    sig match
+        Quit(r, n) ->
+            if v.steps.stopping != NotStopping then return stop_sentence(v)
+
+            v.steps.exited = true
+            said_at(s"`exit(${n})` was called, which ended this call", r.at, r.src)
+        _ -> complaint(sig)
+end ended_by
+
+// Leave nothing of a stopped run to happen later, and nothing of it to be said of the next call.
+//
+// **Everything outstanding on the handle goes**, what an earlier call left for the host to pump
+// included, there being one loop and one queue: timers, sockets, requests, watchers, windows, child
+// processes and actors are closed, open database transactions are rolled back, and every suspended call
+// is dropped where it stands. What stays is what a program can name: the heap, the session, a store it
+// opened, and a generator resting at a `yield`.
+//
+// `mark` and `emark` are where the shadow stack stood when the run began: a call unwound in a hurry
+// may have left holds above them.
+private put_away(v: *Vm, mark: usize, emark: usize)
+    val watching = v.watch_generation
+
+    close_events(false)
+
+    // Which is when libuv runs the close callbacks. **The run is still being ended while it does**, so
+    // a function of the program's reached from one stops at its first step.
+    v.events.pass(NoWait)
+    v.watch_generation = watching
+
+    v.machine = fresh_machine()
+    drop_suspended(v)
+    reset_async()
+    forget_carried()
+    release(mark)
+    release_env(emark)
+
+    if v.steps.stopping == CancelAsked then v.steps.cancel.store(0u32)
+
+    if v.walk_spent
+        v.walk_spent = false
+        v.heap_exhausted = false
+
+    v.loop_fault = None
+    v.steps.stopping = NotStopping
+end put_away
+
+// Forget every call standing at an `await`, and every generator that was working out its next value.
+private drop_suspended(v: *Vm)
+    val resting = resting_generators(v)
+
+    for i in 0..<v.parked.len()
+        if v.parked[i].live && !holds_machine(resting, i)
+            // **The promise it stands on may outlive it**, and would hand its answer to whatever is
+            // parked here next.
+            val stack = &v.parked[i].stack
+
+            if stack.len() > 0
+                stack[stack.len() - 1] match
+                    Promise(pr) -> pr.waiters.clear()
+                    _ -> ()
+
+            v.parked[i] = spent_machine()
+        end if
+    end for
+end drop_suspended
+
+private holds_machine(resting: Buf[usize], id: usize) -> bool
+    for i in 0..<resting.len()
+        if resting[i] == id then return true
+
+    false
+end holds_machine
