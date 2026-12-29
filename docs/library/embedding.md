@@ -297,6 +297,9 @@ instead of to standard output. The bytes are good for the length of the call. `f
 output back. It runs while the program that printed is still running, so what a host function may do it
 may do: `slate_call` works from inside it, and `slate_eval` and `slate_pump` are refused.
 
+`f` is called for what [an actor](actor.md) prints as well, always on the thread that is using the
+handle: inside the `slate_eval`, `slate_call`, `slate_pump` or `slate_run_until_idle` that is running.
+
 ## The event loop
 
 ```c

@@ -123,10 +123,14 @@ js_runtime_actor_kids() -> string = raw"""
         // ends.
         const finishActors = () => {
             for (const [id, kid] of ACT.kids) {
-                if (kid.dead || kid.asked || kid.detached || kid.worker === null) continue
+                if (kid.dead || kid.detached || kid.worker === null) continue
+
+                // One the program has already asked to stop is waited for like any other.
+                kid.worker.ref()
+
+                if (kid.asked) continue
 
                 kid.asked = true
-                kid.worker.ref()
                 sendTo(kid.worker, { k: "stop", to: id })
             }
         }
@@ -169,6 +173,61 @@ js_runtime_actor_kids() -> string = raw"""
             ACT.limits.clear()
         }
 
+        // -- what an actor prints ------------------------------------------------------------------------
+
+        // **A worker's lines are the main thread's to write**, posted on the port its messages travel on
+        // and so in order with them: a line is out before the answer sent after it, and the host hands
+        // over everything posted before a worker's end before it says the worker has ended.
+        //
+        // The most memory a worker's lines may take between being printed and being written, past which
+        // it waits (`MostUnsaid` in `actor_lines.sysl`). The main thread never stands still waiting for a
+        // worker, so the wait ends at its next turn. **A line longer than that goes alone.**
+        const MOST_UNSAID = 1048576
+
+        const lineCost = (line) => line.length * 2 + 128
+
+        // The count both threads keep, and `null` where this host shares no memory between them -- a page
+        // that is not cross-origin isolated -- where the lines are bounded by nothing.
+        const unsaidCount = () =>
+            typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null
+
+        // The worker's side.
+        const postLine = (line) => {
+            if (ACT.says === null) return
+
+            const held = ACT.unsaid
+
+            if (held !== null) {
+                const cost = lineCost(line)
+
+                for (;;) {
+                    const n = Atomics.load(held, 0)
+
+                    if (n === 0 || n + cost <= MOST_UNSAID) break
+
+                    Atomics.wait(held, 0, n)
+                }
+
+                Atomics.add(held, 0, cost)
+            }
+
+            ACT.says.postMessage({ k: "line", line: line })
+        }
+
+        // The main thread's. An actor nobody knows is one of a program that has been put away.
+        const sayFor = (kid, line) => {
+            if (kid === undefined) return
+
+            $.host.write(line)
+
+            if (kid.unsaid === null) return
+
+            const cost = lineCost(line)
+
+            // Not at every line, a worker that had to wait going on at half the bound.
+            if (Atomics.sub(kid.unsaid, 0, cost) - cost <= MOST_UNSAID / 2) Atomics.notify(kid.unsaid, 0)
+        }
+
         // -- the worker's own entry ----------------------------------------------------------------------
 
         // **What the emitted bundle calls instead of running the program, when it is a worker.** The
@@ -182,9 +241,13 @@ js_runtime_actor_kids() -> string = raw"""
         $.loadingModule = (name) => { LOADING_MODULE = name }
 
         $.actorWorker = (load) => {
+            $.host.write = postLine
+
             if (NODE_START !== null) {
                 ME.id = NODE_START.id
                 ACT.port = WT.parentPort
+                ACT.says = ACT.port
+                ACT.unsaid = NODE_START.unsaid
 
                 WT.parentPort.on("message", (m) => arrived(m))
                 startServing(load, NODE_START.name, NODE_START.args)
@@ -200,6 +263,8 @@ js_runtime_actor_kids() -> string = raw"""
 
                 if (m.k === "start" && ME.id === null) {
                     ME.id = m.id
+                    ACT.says = self
+                    ACT.unsaid = m.unsaid
                     startServing(load, m.name, m.args)
 
                     return

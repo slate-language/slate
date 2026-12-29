@@ -256,6 +256,14 @@ There is no registry and no name service: an actor is reachable by whoever was g
 dead actor's handle is still a value** — it prints, it compares, it can be stored; what it cannot do is
 deliver.
 
+**What an actor prints comes out where its program's own prints do**, and so does what an actor's actor
+prints. One actor's lines come out in the order it printed them and before any answer, fault or end that
+followed them; between two actors, or an actor and the program, there is no order. All of it is out by
+the time the program ends, except what a detached actor is still printing and what an `exit`, a fault or
+a stopped run cuts short. The lines are said by whoever spawned the actor, whenever that one waits — at
+an `await`, in `spawn`, at the end of the program — so an actor that has printed a megabyte nobody has
+said yet waits too, inside `print`.
+
 **Per sender, in order. Between senders, no order at all.** Two `send`s from one actor arrive in the
 order they were written; a `send` from A and a `send` from B race. So a program that wants one actor's
 message to have landed before its own asks for it to: below, the worker `ask`s the boss and the program
@@ -462,8 +470,11 @@ ends — the same refusals, naming the same field, and shared structure and cycl
 host clones is the encoded form. `transfer(b)` is the one thing handed over as itself, riding
 `postMessage`'s transfer list.
 
-**Four differences, and each is a host limit rather than a gap:**
+**Five differences, and each is a host limit rather than a gap:**
 
+- **A page holds however much its actors print**, unless it is cross-origin isolated: the megabyte an
+  actor may have unsaid is counted in memory both threads can see, and other pages have none. Under node
+  it is counted as in the interpreter.
 - **`heap` does nothing in a browser.** Under node it is the worker's
   `maxOldGenerationSizeMb`, which is the nearest thing a JavaScript host has to a per-actor heap; a
   page offers no such knob at all, and the option is accepted and ignored there.
