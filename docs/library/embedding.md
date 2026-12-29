@@ -294,7 +294,9 @@ after which a program on `vm` may write `print(host_add(40, 2))`.
 `slate_on_output` sends every line a program on that handle prints to `f`, without the newline,
 with the `user` pointer beside it — from `slate_eval` and from a function `slate_call` runs alike —
 instead of to standard output. The bytes are good for the length of the call. `f` null puts standard
-output back.
+output back. `f` is called for what [an actor](actor.md) prints as well, always on the thread that is
+using the handle: inside the `slate_eval`, `slate_call`, `slate_pump` or `slate_run_until_idle` that is
+running.
 
 ## The event loop
 

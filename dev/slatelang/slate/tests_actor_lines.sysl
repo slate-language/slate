@@ -1,0 +1,324 @@
+module dev.slatelang.slate
+@tests
+
+import sh.sysl.libuv
+import sysl.buf.{Buf, buf}
+import sysl.raw.ptr_cast
+import sysl.text.{Search, cstring, from_utf8_unchecked}
+
+// What an actor prints: that it comes out where its program's own prints do, in order, before whatever
+// the actor sent after it, on the thread that is using the handle -- and that an actor that prints more
+// than anybody takes waits, and can still be ended (`actor_lines.sysl`).
+//
+// **Every one runs under the watchdog of `tests_embed_stop.sysl`**, a wait for room to print in being one
+// that a mistake makes endless. Every name carries the word PRINTS, for `--filter`.
+
+private val FromActor: string = "import { spawn, ask, send, detach, me, done, stop } from slate:actor\n"
+
+private val Flooding: string = "actor Flood\n    on count(self, n)\n        for i in 0..<n\n            print(i)\n    on spin(self)\n        while true\n            print(\"a line of a flood that never ends\")\n    on hi(self) = \"hi\"\n"
+
+// What one program printed, run in the VM the suite is in.
+private says(program: string, said: string) = watched(() -> assert_eq(out(FromActor + program), said))
+
+// -- where a line comes out ---------------------------------------------------------------------------
+
+@test
+WHAT_AN_ACTOR_PRINTS_COMES_OUT_WITH_WHAT_ITS_PROGRAM_PRINTS() =
+    says("actor W\n    on work(self, n)\n        print(\"one\")\n        print(\"two\", n)\nval a = spawn(W)\nsend(a.work, 1)\nprint(\"main\")", "main\none\ntwo 1")
+
+@test
+WHAT_AN_ACTOR_PRINTS_AS_IT_IS_MADE_IS_OUT_WHEN_spawn_RETURNS() =
+    says("actor W\n    var n = print(\"made\")\n    on hi(self) = 1\nspawn(W)\nprint(\"spawned\")", "made\nspawned")
+
+@test
+WHAT_AN_ACTOR_PRINTS_BEFORE_IT_FAILS_TO_BE_MADE_IS_OUT_BEFORE_THE_FAULT() =
+    says("actor W\n    var n = print(\"making\")\n    var broken = assert(false, \"no\")\ntry\n    spawn(W)\ncatch e\n    print(\"caught\", e.message)", "making\ncaught no")
+
+@test
+WHAT_AN_ACTOR_PRINTS_COMES_BEFORE_THE_ANSWER_THE_FAULT_AND_THE_END_AFTER_IT()
+    says("actor W\n    on f(self)\n        print(\"working\")\n        return 5\nprint(await ask(spawn(W).f))", "working\n5")
+    says("actor W\n    async on f(self)\n        print(\"one\")\n        await sleep(1)\n        print(\"two\")\n        return 3\nprint(await ask(spawn(W).f))", "one\ntwo\n3")
+    says("actor W\n    on f(self)\n        print(\"working\")\n        assert(false, \"broke\")\nval w = spawn(W)\ntry\n    await ask(w.f)\ncatch e\n    print(e.message)", "working\nbroke")
+    says("actor W\n    on f(self) = print(\"working\")\nval w = spawn(W)\nsend(w.f)\nstop(w)\nawait done(w)\nprint(\"over\")", "working\nover")
+
+// A handler's timer outlives the message, and an actor asked to stop runs it down.
+@test
+WHAT_AN_ACTOR_PRINTS_FROM_A_TIMER_AFTER_IT_WAS_ASKED_TO_STOP_IS_NOT_LOST() =
+    says("actor W\n    on f(self) = setTimeout(() -> print(\"late\"), 20)\nval w = spawn(W)\nsend(w.f)\nstop(w)\nprint(\"main\")", "main\nlate")
+
+@test
+WHAT_AN_ACTORS_ACTOR_PRINTS_GOES_UP_THROUGH_ITS_SPAWNERS()
+    says("actor Inner\n    var n = print(\"inner made\")\n    on go(self)\n        print(\"inner\")\n        return 1\nactor Middle\n    var kid = spawn(Inner)\n    var n = print(\"middle made\")\n    async on go(self)\n        val got = await ask(self.kid.go)\n        print(\"middle\", got)\n        return got + 1\nactor Outer\n    var kid = spawn(Middle)\n    async on go(self)\n        val got = await ask(self.kid.go)\n        print(\"outer\", got)\nawait ask(spawn(Outer).go)\nprint(\"main\")",
+        "inner made\nmiddle made\ninner\nmiddle 1\nouter 2\nmain")
+
+    // Nobody asks these for anything: each is run down by the one above it.
+    says("actor Inner\n    on go(self) = print(\"inner\")\nactor Outer\n    var kid = spawn(Inner)\n    on go(self) = send(self.kid.go)\nsend(spawn(Outer).go)", "inner")
+
+@test
+WHAT_A_MODULE_PRINTS_AS_AN_ACTOR_LOADS_IT_COMES_OUT() = watched(() ->
+    val dir = libuv.mkdtemp_sync("/tmp/slate-prints-XXXXXX").unwrap()
+
+    libuv.write_file_sync(s"${dir}/loud.sl", "print(\"loaded\")\nexport word() = \"word\"\n".bytes).unwrap()
+
+    val h = embed_new(0)
+
+    assert_eq(told(h, FromActor + s"import { word } from \"${dir}/loud.sl\"\nactor W\n    on hi(self) = word()\nval w = spawn(W)\nprint(\"spawned\")\nprint(await ask(w.hi))"),
+        "0|loaded|loaded|spawned|word")
+    embed_free(h)
+    scrub(dir))
+
+// -- how much of it there may be --------------------------------------------------------------------------
+
+// What an output function heard: how many lines, how many of them were not the next number, and how
+// many came on another thread than the one that made this.
+private struct Ledger
+    lines: usize
+    astray: usize
+    foreign: usize
+    here: libuv.ThreadId
+
+private ledger() -> &Ledger = Ledger(0, 0, 0, libuv.current_thread())
+
+private entered_line(bytes: *const u8, len: usize, user: *u8)
+    val into: *Ledger = ptr_cast(user)
+
+    if from_utf8_unchecked(bytes[0..<len]) != s"${into.lines}" then into.astray += 1
+    if !(libuv.current_thread() == into.here) then into.foreign += 1
+
+    into.lines += 1
+end entered_line
+
+private entering(h: *Embedded, into: &Ledger) = embed_on_output(h, &entered_line, ptr_cast(&*into))
+
+// The same on a handle that may do anything and on one restricted to actors.
+private on_both(go: *Embedded -> unit) = watched(() ->
+    val h = embed_new(0)
+
+    go(h)
+    embed_free(h)
+
+    val r = embed_new_restricted(0)
+
+    assert_eq(allowed(r, "slate:actor"), 0)
+    go(r)
+    embed_free(r))
+
+// The most the first actor on the handle had unsaid while its spawner stood here, which is until that
+// actor had to wait and a while longer.
+private busy(h: *Embedded, argv: *u64, argc: usize, user: *u8) -> u64
+    val box = h.vm.spawned[0].box
+    var most: usize = 0
+    var waited = false
+
+    for i in 0..<5000
+        box.lock.lock()
+
+        if box.unsaid > most then most = box.unsaid
+        if box.stalled then waited = true
+
+        box.lock.unlock()
+
+        if waited && i % 20 == 19 then break
+
+        libuv.sleep(1)
+    end for
+
+    embed_int(h, if waited then long(most) else -1)
+end busy
+
+@test
+A_HUNDRED_THOUSAND_LINES_AN_ACTOR_PRINTS_WHILE_NOBODY_LISTENS_ALL_ARRIVE_IN_ORDER_WITHIN_THE_BOUND() = on_both(h ->
+    val heard = ledger()
+    val c = cstring("busy")
+
+    entering(h, heard)
+    assert_eq(embed_register(h, c.ptr, c.len, &busy, null), 0)
+    assert_eq(handed(h, FromActor + Flooding + "val a = spawn(Flood)\nsend(a.count, 100000)\nval most = busy()\nawait ask(a.hi)"), 0, said_by(h))
+
+    val most = held_int(h, "most")
+
+    assert(most > 0, "the actor had to wait")
+    assert(most <= long(MostUnsaid), s"${most} bytes were held")
+    assert(most > long(MostUnsaid / 2), s"and it did not wait for nothing: ${most}")
+    assert_eq(heard.lines, 100000usize)
+    assert_eq(heard.astray, 0usize)
+    assert_eq(heard.foreign, 0usize)
+    assert_eq(h.vm.output.len(), 0usize))
+
+// The same out of a constructor, at which `spawn` itself is waiting -- with two spawners between the
+// one that prints and the program, each of them waiting for the next.
+@test
+A_FLOOD_AN_ACTOR_PRINTS_AS_IT_IS_MADE_ARRIVES_WHILE_ITS_SPAWNERS_WAIT() = on_both(h ->
+    val heard = ledger()
+
+    entering(h, heard)
+    assert_eq(handed(h, FromActor + "flood()\n    for i in 0..<30000\n        print(i)\nactor Inner\n    var n = flood()\nactor Middle\n    var kid = spawn(Inner)\nactor Outer\n    var kid = spawn(Middle)\n    on hi(self) = 1\nspawn(Outer)"), 0, said_by(h))
+    assert_eq(heard.lines, 30000usize)
+    assert_eq(heard.astray, 0usize)
+    assert_eq(heard.foreign, 0usize))
+
+// Its spawner has been asked to stop, and is waiting to join it.
+@test
+A_FLOOD_AN_ACTOR_PRINTS_WHILE_ITS_SPAWNER_WAITS_FOR_IT_TO_END_ARRIVES() = on_both(h ->
+    val heard = ledger()
+
+    entering(h, heard)
+    assert_eq(handed(h, FromActor + Flooding + "actor Outer\n    var kid = spawn(Flood)\n    on go(self) = send(self.kid.count, 30000)\nval b = spawn(Outer)\nsend(b.go)\nstop(b)"), 0, said_by(h))
+    assert_eq(heard.lines, 30000usize)
+    assert_eq(heard.astray, 0usize))
+
+@test
+A_LINE_AN_ACTOR_PRINTS_THAT_IS_LONGER_THAN_THE_BOUND_ARRIVES_WHOLE() =
+    says("actor W\n    on f(self)\n        print(\"before\")\n        print(\"xy\".repeat(1500000))\n        print(\"after\")\nval w = spawn(W)\nsend(w.f)", s"before\n${"xy".repeat(1500000)}\nafter")
+
+// Each prints more than the bound while it waits for the other's answer.
+@test
+TWO_ACTORS_THAT_ANSWER_EACH_OTHER_WHILE_EACH_PRINTS_BOTH_FINISH() = on_both(h ->
+    val into: &Tally = Tally(0)
+
+    embed_on_output(h, &tallied, ptr_cast(&*into))
+    assert_eq(handed(h, FromActor + "val wide = 5000\nactor P\n    on pong(self, n)\n        print(\"-\".repeat(5000))\n        return n + 1\n    async on run(self, other)\n        var n = 0\n        while n < 400\n            print(\"+\".repeat(5000))\n            n = await ask(other.pong, n)\n        return n\nval a = spawn(P)\nval b = spawn(P)\nval got = await all([ask(a.run, b), ask(b.run, a)])\nassert(got[0] == 400 && got[1] == 400)"), 0, said_by(h))
+    assert_eq(into.lines, 1600usize))
+
+// How many lines, whatever they say.
+private struct Tally
+    lines: usize
+
+private tallied(bytes: *const u8, len: usize, user: *u8)
+    val into: *Tally = ptr_cast(user)
+
+    into.lines += 1
+
+// -- being ended while there is no end to it --------------------------------------------------------------
+
+private cancel_soon(h: *Embedded)
+    libuv.sleep(50)
+    embed_cancel(h)
+
+// Run a program that another thread cancels: it comes back cancelled, and the handle says what the next
+// one prints and nothing of the last.
+private ended_by_a_cancel(h: *Embedded, program: string)
+    val into: &Tally = Tally(0)
+
+    embed_on_output(h, &tallied, ptr_cast(&*into))
+
+    val t = libuv.thread(() -> cancel_soon(h)).expect("the thread started")
+    val code = handed(h, program)
+
+    t.join().expect("the thread ended")
+    assert_eq(code, 1, program)
+    assert_eq(embed_outcome(h), OutcomeCancelled, said_by(h))
+    assert_eq(h.vm.spawned.len(), 0usize)
+    assert_eq(told(h, "print(1)"), "0|1", "and the handle goes on")
+end ended_by_a_cancel
+
+@test
+A_CANCEL_ENDS_AN_ACTOR_THAT_PRINTS_WITHOUT_END() = on_both(h ->
+    // Its spawner takes the lines, then takes none, and then is itself waiting for the actor.
+    ended_by_a_cancel(h, FromActor + Flooding + "await ask(spawn(Flood).spin)")
+    ended_by_a_cancel(h, "send(spawn(Flood).spin)\nwhile true\n    1")
+    ended_by_a_cancel(h, "actor Made\n    var n = (() ->\n        while true\n            print(\"making\"))()\nspawn(Made)")
+    ended_by_a_cancel(h, "actor Over\n    var kid = spawn(Flood)\n    on go(self) = send(self.kid.spin)\nval o = spawn(Over)\nsend(o.go)\nstop(o)"))
+
+@test
+FREEING_A_HANDLE_ENDS_AN_ACTOR_THAT_PRINTS_WITHOUT_END() = watched(() ->
+    for i in 0..<10
+        val h = if i % 2 == 0 then embed_new(0) else embed_new_restricted(0)
+        val into: &Tally = Tally(0)
+
+        if i % 2 == 1 then assert_eq(allowed(h, "slate:actor"), 0)
+
+        embed_set_manual_loop(h, 1)
+        embed_on_output(h, &tallied, ptr_cast(&*into))
+        assert_eq(handed(h, FromActor + Flooding + "actor Over\n    var kid = spawn(Flood)\n    on go(self) = send(self.kid.spin)\nsend(spawn(Flood).spin)\nsend(spawn(Over).go)"), 0, said_by(h))
+
+        // Long enough for both to be waiting for room, and then not.
+        if i < 4 then libuv.sleep(30)
+
+        if i % 3 == 0 then embed_pump(h)
+
+        val before = into.lines
+
+        embed_free(h)
+        assert_eq(into.lines, before, "and a handle being freed says nothing"))
+
+// **The program ends without it**, however fast it prints: a loop that keeps being woken is not one with
+// something left on it.
+@test
+A_DETACHED_ACTOR_THAT_PRINTS_WITHOUT_END_DOES_NOT_HOLD_ITS_PROGRAM_OPEN() = on_both(h ->
+    val into: &Tally = Tally(0)
+
+    embed_on_output(h, &tallied, ptr_cast(&*into))
+    assert_eq(handed(h, FromActor + Flooding + "val a = spawn(Flood)\ndetach(a)\nsend(a.spin)\nawait sleep(20)"), 0, said_by(h))
+    assert(into.lines > 0, "what it printed while the program ran came out"))
+
+// -- where it goes on a handle ------------------------------------------------------------------------------
+
+@test
+WHAT_AN_ACTOR_PRINTS_GOES_TO_ITS_HOSTS_OUTPUT_FUNCTION_ON_THE_HOSTS_THREAD() = on_both(h ->
+    val heard = ledger()
+
+    entering(h, heard)
+    assert_eq(handed(h, FromActor + Flooding + "actor Outer\n    var kid = spawn(Flood)\n    async on go(self) = await ask(self.kid.count, 50)\nawait ask(spawn(Outer).go)"), 0, said_by(h))
+    assert_eq(heard.lines, 50usize)
+    assert_eq(heard.astray, 0usize)
+    assert_eq(heard.foreign, 0usize)
+    assert_eq(h.vm.output.len(), 0usize))
+
+// A host that turns the loop itself hears them as it pumps, and not before.
+@test
+WHAT_AN_ACTOR_PRINTS_WAITS_FOR_THE_PUMP_OF_A_HOST_THAT_OWNS_THE_LOOP() = on_both(h ->
+    val heard = ledger()
+
+    embed_set_manual_loop(h, 1)
+    entering(h, heard)
+    assert_eq(handed(h, FromActor + Flooding + "val a = spawn(Flood)\nsend(a.count, 10)"), 0, said_by(h))
+    libuv.sleep(20)
+    assert_eq(heard.lines, 0usize)
+    assert_eq(embed_run_until_idle(h), 0, said_by(h))
+    assert_eq(heard.lines, 10usize)
+    assert_eq(heard.foreign, 0usize))
+
+@test
+WHAT_A_RESTRICTED_ACTOR_PRINTS_GOES_NOWHERE_WITHOUT_AN_OUTPUT_FUNCTION() = watched(() ->
+    val r = embed_new_restricted(0)
+
+    assert_eq(allowed(r, "slate:actor"), 0)
+
+    // The suite reads this process's stdout, so a line written there would be seen in its report.
+    assert_eq(handed(r, FromActor + "actor W\n    var n = print(\"THIS LINE IS NOT FOR STDOUT\")\n    on f(self) = print(\"NOR IS THIS\")\nawait ask(spawn(W).f)"), 0, said_by(r))
+    assert_eq(r.vm.output.len(), 0usize)
+    assert_eq(told(r, "await ask(spawn(W).f)"), "0|THIS LINE IS NOT FOR STDOUT|NOR IS THIS")
+    embed_free(r))
+
+// -- under JavaScript ------------------------------------------------------------------------------------------
+
+// `tests/js/p63.sl` is the program both back ends run and compare; these are the ones whose lines are
+// too many for that, or have no order.
+@test
+A_HUNDRED_THOUSAND_LINES_A_WORKER_PRINTS_ALL_ARRIVE_IN_ORDER_UNDER_NODE() = watched(() ->
+    val said = node_said(FromActor + Flooding + "val a = spawn(Flood)\nsend(a.count, 100000)\nvar x = 0\nwhile x < 3000000\n    x += 1\nprint(\"main\")")
+    var astray: usize = 0
+    var lines: usize = 0
+    var from: usize = 0
+    val b = said.bytes
+
+    assert(said.starts_with("main\n0\n1\n"), "the program never waited, so its own line is first")
+    from = 5
+
+    for i in 5..b.len
+        if i == b.len || b[i] == u8('\n')
+            if said[from..<i] != s"${lines}" then astray += 1
+
+            lines += 1
+            from = i + 1
+
+    assert_eq(lines, 100000usize)
+    assert_eq(astray, 0usize))
+
+@test
+A_DETACHED_WORKER_THAT_PRINTS_WITHOUT_END_DOES_NOT_HOLD_ITS_PROGRAM_OPEN_UNDER_NODE() = watched(() ->
+    val said = node_said(FromActor + Flooding + "val a = spawn(Flood)\ndetach(a)\nsend(a.spin)\nawait sleep(200)\nprint(\"over\")")
+
+    assert(said.contains("a line of a flood"), "what it printed while the program ran came out")
+    assert(said.contains("\nover"), "and the program ended"))

@@ -104,6 +104,10 @@ an actor that faults rejecting both its `ask` and its `done` with the same sente
 settling `done` with `null`. **Nothing in it prints a handle** — an actor's number is the
 interpreter's slot on one side and a worker's id on the other.
 
+**`p63.sl` is about what an actor PRINTS**: as it is made, from a module it loads, before an answer and
+before a fault, from an actor of an actor, more of it than may be unsaid at once, and from a timer left
+running after `stop`. Every order in it is fixed by an answer.
+
 **`p39.sl` is about how a real is written, and the two halves of that share no code.** Under `slate
 js` the host's own `String(x)` is the answer; in the interpreter `real_text` searches `%g` from one
 significant figure to seventeen for the first that reads back, and then lays the digits out by
