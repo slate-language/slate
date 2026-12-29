@@ -614,6 +614,7 @@ js_runtime_actor() -> string = raw"""
 
             if (m.k === "reply") { settle(m); return }
             if (m.k === "ack") { acked(m.of); return }
+            if (m.k === "gone") { ACT.outbox.delete(m.of); return }
             if (m.k === "call") { serveCall(m); return }
             if (m.k === "stop") { asked_to_stop(); return }
 
@@ -659,15 +660,17 @@ js_runtime_actor() -> string = raw"""
         const faultParts = (e) => {
             const held = $.caught(e)
 
-            // **A VALUE fault has no `message`, `file` or `line` to read**, the object a `catch` is
-            // handed being the program's own value. The sentence is what `said` answers either way,
-            // and the place comes off the error the host is still holding.
-            if (!(held instanceof $.SObj) || typeof held.getName("message") !== "string")
-                return { why: $.said(e), file: e === null || typeof e !== "object" || typeof e.file !== "string" ? "" : e.file,
-                    line: e === null || typeof e !== "object" || typeof e.line !== "number" ? 0 : e.line }
+            // **A VALUE fault has no `file` or `line` of its own to read, and perhaps no `message`**, the
+            // object a `catch` is handed being the program's own value. The sentence is what `said`
+            // answers either way, and the place comes off the error the host is still holding.
+            const own = held instanceof $.SObj ? (name) => held.getName(name) : () => undefined
+            const thrown = e === null || typeof e !== "object" ? {} : e
+            const why = own("message")
+            const file = typeof own("file") === "string" ? own("file") : thrown.file
+            const line = $.isInt(own("line")) ? Number(own("line")) : thrown.line
 
-            return { why: held.getName("message"), file: held.getName("file"),
-                line: Number(held.getName("line")) }
+            return { why: typeof why === "string" ? why : $.said(e), file: typeof file === "string" ? file : "",
+                line: typeof line === "number" ? line : 0 }
         }
 
         // -- serving a call ----------------------------------------------------------------------------
@@ -753,13 +756,8 @@ js_runtime_actor() -> string = raw"""
                 answered = $.method(ACT.serving, m.name, args)
             } catch (e) {
                 // **An actor that faults dies**, exactly as an unhandled fault stops a program. The
-                // pending `ask` is rejected with the fault and so is every other one, by the death
-                // the main thread broadcasts when this worker exits.
-                const parts = faultParts(e)
-
-                replyTo(m, false, null, parts)
-                finishedOne(m)
-                dieOf(parts)
+                // pending `ask` is rejected with the fault, and then every other one is.
+                dieOf(faultParts(e), m)
 
                 return
             }
@@ -824,12 +822,18 @@ js_runtime_actor() -> string = raw"""
             }
         }
 
-        const dieOf = (parts) => {
-            post({ k: "died", to: "", from: ME.id, why: parts.why, file: parts.file, line: parts.line })
+        // **A fault ends this worker where it stands**: the main thread is told, with the call that
+        // raised it where one did, and nothing after this line runs. It goes out where the lines do, a
+        // timer left running past an orderly stop being free to fault.
+        const dieOf = (parts, m) => {
+            if (ACT.says === null) return
 
-            ACT.stopping = true
+            ACT.says.postMessage({ k: "died", to: "", from: ME.id, why: parts.why, file: parts.file, line: parts.line,
+                asker: m === null ? "" : m.from, ticket: m === null ? null : m.ticket })
+            ACT.port = null
+            ACT.says = null
 
-            runDown()
+            standStill()
         }
 
         // -- the main thread's side of a worker ----------------------------------------------------------
@@ -903,7 +907,7 @@ js_runtime_actor() -> string = raw"""
             }
 
             w.onmessage = (ev) => fromWorker(id, ev.data)
-            w.onerror = (ev) => pretendDied(id, String(ev && ev.message ? ev.message : ev))
+            w.onerror = (ev) => kidFaulted(id, { why: String(ev && ev.message ? ev.message : ev), file: "", line: 0 })
 
             const unsaid = unsaidCount()
 
@@ -955,12 +959,19 @@ js_runtime_actor() -> string = raw"""
         }
 
         const fromWorker = (src, m) => {
-            if (m.k === "line") { sayFor(ACT.kids.get(src), m.line); return }
+            const kid = ACT.kids.get(src)
+
+            // What was still on its way from an actor that has been ended.
+            if (kid === undefined || kid.dead) return
+
+            if (m.k === "line") { sayFor(kid, m.line); return }
 
             if (m.k === "died") {
-                const kid = ACT.kids.get(src)
+                // The call that faulted is answered first, as its own answer would have been.
+                if (m.ticket !== null)
+                    route({ k: "reply", to: m.asker, ticket: m.ticket, ok: false, why: m.why, file: m.file, line: m.line })
 
-                if (kid !== undefined) kid.fault = { why: m.why, file: m.file, line: m.line }
+                kidFaulted(src, { why: m.why, file: m.file, line: m.line })
 
                 return
             }
