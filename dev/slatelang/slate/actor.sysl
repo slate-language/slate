@@ -113,11 +113,15 @@ end mark_actors
 //
 // **A thread outlives the program that started it unless it is joined**, which is the sharpest entry
 // on `reset_events`' list: the suite is one process, so an actor left running is a thread of the next
-// test's.
+// test's. **Each is ended rather than asked**: whoever would have waited for it to finish has gone, and
+// one in a loop of its own would be waited for here for ever.
 forget_actors()
     val v = current()
 
-    stop_spawned_actors()
+    stop_spawned_actors(true)
+
+    // An actor's own mailbox is its thread's to close, and stands while its programs are loaded.
+    if v.is_actor then return
 
     (v.inbox, v.inbox_note) match
         (Some(b), Some(m)) -> shut_mailbox(b, m)
@@ -143,13 +147,15 @@ end forget_actors
 // leaves this VM's own mailbox alone, because the death broadcast has still to be made through it and
 // whoever spawned this actor may still ask about it.
 //
+// **`at_once` ends each wherever it has got to**, where the note alone asks it to finish what it has:
+// a handler in a loop of its own never reads a note. A run the host is ending ends its actors the same
+// way, and a cancel that arrives while this waits is passed on to the actor being waited for -- which
+// does the same for its own, so none is out of reach.
+//
 // Not `private`: `actor_run.sysl` calls it as the thread winds down.
-stop_spawned_actors()
+stop_spawned_actors(at_once: bool)
     val v = current()
-
-    // **A run the host is ending ends its actors too**, wherever they have got to: the join below
-    // waits for a thread, and a handler in a loop of its own would never read the note.
-    val ending = v.steps.stopping != NotStopping
+    val ending = at_once || halted(v)
 
     for i in 0..<v.spawned.len()
         if ending then cancel_actor(v.spawned[i].box)
@@ -159,11 +165,14 @@ stop_spawned_actors()
     for i in 0..<v.spawned.len()
         val s = v.spawned[i]
 
+        wait_for_actor(v, s.box, true)
+
         s.thread.join() match
             Ok(_) -> ()
             Err(_) -> ()
 
         free_actor_slot(s.id)
+        drop_start(s.box)
 
     v.spawned.clear()
     v.actor_waits.clear()
@@ -186,13 +195,13 @@ ensure_inbox(at: Span) -> Result[unit, Signal]
         Err(e) -> return Err(failure(at, s"an actor mailbox could not be locked: ${e}"))
         Ok(m) -> m
 
-    val ready = libuv.semaphore(0u32) match
+    val turn = libuv.cond() match
         Err(e) -> return Err(failure(at, s"an actor mailbox could not be made: ${e}"))
-        Ok(sm) -> sm
+        Ok(c) -> c
 
-    var box: &sync ActorBox = ActorBox(lock, ready, None, None, 0, DefaultMailbox, 0, 0,
-        null, 0, null, 0, null, 0, null, 0, 0,
-        true, null, 0, true, false, false, null, 0, null, 0, v.fence)
+    var box: &sync ActorBox = ActorBox(lock, turn, None, None, 0, DefaultMailbox, 0, 0,
+        null, 0, null, 0, null, 0, 0,
+        true, null, 0, true, false, false, null, 0, null, false, 0, v.fence)
 
     take_actor_slot(box) match
         None -> return Err(failure(at, s"this program has ${MaxActors} actors at once, which is as many as one process holds"))
@@ -421,8 +430,9 @@ do_actor_spawn(args: Args, at: Span) -> Step
         Some(n) -> n
         None -> return fault(at, "`spawn` takes an `actor` declaration, and this object is not one")
 
-    if obj_get_name(shape, ActorTag).is_none()
-        return fault(at, s"`spawn` takes an `actor` declaration, and `${name}` is a class -- an actor is declared with `actor`, which is what gives it handlers another thread can reach")
+    val src = obj_get_name(shape, ActorTag) match
+        Some(Int(n)) -> usize(n)
+        _ -> return fault(at, s"`spawn` takes an `actor` declaration, and `${name}` is a class -- an actor is declared with `actor`, which is what gives it handlers another thread can reach")
 
     val given = args.len() - 1
     val takes = maker_arity(cls, at)?
@@ -447,7 +457,7 @@ do_actor_spawn(args: Args, at: Span) -> Step
     val payload = encode_ctor(made, at)?
 
     ensure_inbox(at)?
-    start_actor(name, payload, how, at)
+    start_actor(name, src, payload, how, at)
 end do_actor_spawn
 
 private struct SpawnHow
@@ -513,62 +523,76 @@ private encode_ctor(made: Buf[Value], at: Span) -> Result[Buf[u8], Signal]
     Ok(out)
 end encode_ctor
 
-// Start the thread, and wait until it has either published its waker or failed.
+// Start the thread, and wait until the actor has been made or has failed to be. `src` is the file its
+// declaration was written in.
 //
 // **The spawner waits**, so a program that cannot start an actor is told where it wrote `spawn`
 // rather than at some later `ask`.
-private start_actor(name: string, payload: Buf[u8], how: SpawnHow, at: Span) -> Step
-    val src = running_unit().sources[0]
+private start_actor(name: string, src: usize, payload: Buf[u8], how: SpawnHow, at: Span) -> Step
+    val v = current()
+
+    val scripts = encode_scripts(src) match
+        Some(b) -> b
+        None -> return fault(at, s"`${name}` is not an actor this program declares")
 
     val lock = libuv.mutex() match
         Err(e) -> return fault(at, s"an actor's mailbox could not be locked: ${e}")
         Ok(m) -> m
 
-    val ready = libuv.semaphore(0u32) match
+    val turn = libuv.cond() match
         Err(e) -> return fault(at, s"an actor could not be started: ${e}")
-        Ok(sm) -> sm
+        Ok(c) -> c
 
-    var text: Buf[u8] = buf()
-
-    text.extend(src.bytes)
-
-    var box: &sync ActorBox = ActorBox(lock, ready, None, None, 0, how.mailbox, 0, 0,
-        block_of_text(src.name), src.name.bytes.len,
-        block_of(text), text.len(),
+    var box: &sync ActorBox = ActorBox(lock, turn, None, None, 0, how.mailbox, 0, 0,
+        block_of(scripts), scripts.len(),
         block_of_text(name), name.bytes.len,
         block_of(payload), payload.len(),
         how.heap,
-        false, null, 0, false, false, false, null, 0, null, current().steps.limit, current().fence)
+        false, null, 0, false, false, false, null, 0, null, false, v.steps.limit, v.fence)
 
     take_actor_slot(box) match
-        None -> return fault(at, s"this program has ${MaxActors} actors at once, which is as many as one process holds")
+        None ->
+            drop_start(box)
+            return fault(at, s"this program has ${MaxActors} actors at once, which is as many as one process holds")
         Some(_) -> ()
 
     // The stack is asked for by size, so that the actor's VM knows how far it may nest.
     val t = libuv.thread_with_stack(() -> actor_thread(box), ActorStack) match
         Err(e) ->
             free_actor_slot(box.id)
+            drop_start(box)
             return fault(at, s"an actor could not be given a thread: ${e}")
         Ok(t) -> t
 
-    box.ready.wait()
+    wait_for_actor(v, box, false)
 
     box.lock.lock()
 
     val started = box.started
+    val ending = box.ending
     val why = text_of_block(box.start_fault, box.start_fault_len)
 
     box.lock.unlock()
 
-    if !started
+    if started
+        v.spawned.push(Spawned(box, t, false, true, box.id, box.gen))
+    else
         t.join() match
             Ok(_) -> ()
             Err(_) -> ()
 
         free_actor_slot(box.id)
-        return fault(at, why)
+        drop_start(box)
+    end if
 
-    current().spawned.push(Spawned(box, t, false, true, box.id, box.gen))
+    // **A cancel that was passed on to the actor is this run's own**, so it ends here rather than at
+    // whatever its next step is, and what the actor made of being ended is not a fault of the program's.
+    if ending
+        trip(v)
+        refuel(v, at)?
+
+    if !started then return fault(at, why)
+
     Ok(ActorVal(u32(box.id), u32(box.gen)))
 end start_actor
 

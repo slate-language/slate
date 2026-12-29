@@ -1,0 +1,350 @@
+module dev.slatelang.slate
+@tests
+
+import sh.sysl.libuv
+import sysl.text.{Search, cstring, replace_all}
+
+// Actors on an embedded handle: which of its scripts an actor is made out of (`scripts.sysl`), and that
+// the handle can always end one -- being made, working, asleep, or an actor of an actor.
+//
+// **Every one runs under the watchdog of `tests_embed_stop.sysl`**, what the second half guards against
+// being a wait that never ends. Every name carries the word ACTOR, for `--filter`.
+
+private val FromActor: string = "import { spawn, ask, send, detach, me, done } from slate:actor\n"
+
+// The same on a handle that may do anything and on one restricted to actors.
+private on_both(go: *Embedded -> unit) = watched(() ->
+    val h = embed_new(0)
+
+    go(h)
+    embed_free(h)
+
+    val r = embed_new_restricted(0)
+
+    assert_eq(allowed(r, "slate:actor"), 0)
+    go(r)
+    embed_free(r))
+
+// -- which script an actor is declared in --------------------------------------------------------------
+
+@test
+AN_ACTOR_DECLARED_IN_A_LATER_SCRIPT_IS_SPAWNED_BY_IT() = on_both(h ->
+    assert_eq(told(h, "print(1)"), "0|1")
+    assert_eq(told(h, FromActor + "actor Second\n    on hi(self) = \"second\"\nprint(await ask(spawn(Second).hi))"), "0|second")
+    assert_eq(told(h, "actor Third\n    var n\n    on hi(self) = self.n + 1\nprint(await ask(spawn(Third, 2).hi))"), "0|3"))
+
+@test
+AN_ACTOR_DECLARED_IN_AN_EARLIER_SCRIPT_IS_SPAWNED_FROM_ANY_LATER_ONE() = on_both(h ->
+    assert_eq(told(h, FromActor + "actor First\n    on hi(self) = \"first\""), "0|")
+    assert_eq(told(h, "actor Second\n    on hi(self) = \"second\""), "0|")
+    assert_eq(told(h, "print(await ask(spawn(First).hi), await ask(spawn(Second).hi))"), "0|first second")
+
+    // One that declares nothing of its own is a script an actor needs nothing from.
+    assert_eq(told(h, "val a = spawn(Second)"), "0|")
+    assert_eq(told(h, "print(await ask(spawn(First).hi))"), "0|first"))
+
+// A class is what `spawn` is handed, and it stays the one it was whatever takes its name.
+@test
+AN_ACTOR_WHOSE_NAME_IS_DECLARED_AGAIN_IS_STILL_THE_ONE_IT_WAS() = on_both(h ->
+    assert_eq(told(h, FromActor + "actor A\n    on hi(self) = \"old\"\nval old = A"), "0|")
+    assert_eq(told(h, "actor A\n    on hi(self) = \"new\"\nprint(await ask(spawn(A).hi), await ask(spawn(old).hi))"), "0|new old")
+    assert_eq(told(h, "print(await ask(spawn(old).hi), await ask(spawn(A).hi))"), "0|old new"))
+
+// **An actor sees what every script on its handle has declared**, earlier and later than its own, and
+// the later of two under one name -- as a function in the program itself does.
+@test
+AN_ACTOR_SEES_WHAT_EVERY_SCRIPT_ON_THE_HANDLE_HAS_DECLARED() = on_both(h ->
+    assert_eq(told(h, FromActor + "double(n) = n * 2\nclass Point\n    var x\ntype Small = 1 | 2"), "0|")
+    assert_eq(told(h, "actor A\n    on f(self, p) = double(p.x) + (if p is Point then 100 else 0) + (if p.x is Small then 1000 else 0)\n    on g(self) = later()\n    on nest(self) = ask(spawn(A).f, Point(2))\nprint(await ask(spawn(A).f, Point(2)))"), "0|1104")
+    assert_eq(told(h, "later() = \"later\"\nclass Wide from Point\n    var y\ndouble(n) = n * 3\nval a = spawn(A)\nprint(await ask(a.g), await ask(a.f, Wide(5, 1)))"), "0|later 115")
+
+    // And so does an actor an actor spawns.
+    assert_eq(told(h, "print(await ask(spawn(A).nest))"), "0|1106"))
+
+@test
+AN_ACTOR_SPAWNS_ONE_ANOTHER_SCRIPT_DECLARED() = on_both(h ->
+    assert_eq(told(h, FromActor + "actor Boss\n    async on go(self) = await ask(spawn(Hand).hi)"), "0|")
+    assert_eq(told(h, "actor Hand\n    on hi(self) = \"hand\""), "0|")
+    assert_eq(told(h, "print(await ask(spawn(Boss).go))"), "0|hand"))
+
+// A top-level value is not a declaration, whichever script bound it, and the handler that wants one is
+// told so.
+@test
+AN_ACTOR_HAS_NO_TOP_LEVEL_VALUE_OF_ANY_SCRIPT() = on_both(h ->
+    assert_eq(told(h, FromActor + "val limit = 3\nvar seen = 0"), "0|")
+
+    // The script itself uses them, at its top level and in a function, and the actor starts.
+    val said = told(h, "seen = limit + 1\nroom() = limit - 1\nactor A\n    on f(self) = room()\nval a = spawn(A)\ntry\n    await ask(a.f)\ncatch e\n    print(room(), seen, e.message)")
+
+    assert(said.starts_with("0|2 4 `limit` is not defined -- the entry file's top level is not run inside an actor"), said))
+
+private host_seven(h: *Embedded, argv: *u64, argc: usize, user: *u8) -> u64 = embed_int(h, 7)
+
+@test
+AN_ACTOR_STARTS_FROM_A_SCRIPT_THAT_CALLS_WHAT_ITS_HOST_REGISTERED() = on_both(h ->
+    val c = cstring("seven")
+
+    assert_eq(embed_register(h, c.ptr, c.len, &host_seven, null), 0)
+    assert_eq(told(h, FromActor + "actor A\n    on f(self, n) = n + 1\nprint(await ask(spawn(A).f, seven()))"), "0|8"))
+
+// **A script whose declarations cannot be loaded costs an actor that is not its own nothing**: `Odd`
+// is worked out from a top-level `val`, which no actor has.
+@test
+AN_ACTOR_STARTS_BESIDE_A_SCRIPT_WHOSE_DECLARATIONS_NEED_A_VALUE() = on_both(h ->
+    assert_eq(told(h, FromActor + "val base = 3\nclass Odd\n    val from_it = base\nactor Stuck\n    on f(self) = 1"), "0|")
+    assert_eq(told(h, "actor Fine\n    on f(self) = 2\nprint(await ask(spawn(Fine).f))"), "0|2")
+
+    // Its own still cannot, and says why.
+    val said = told(h, "spawn(Stuck)")
+
+    assert(said.starts_with("1|") && said.contains("`base` is not defined"), said)
+    assert_eq(told(h, "print(await ask(spawn(Fine).f))"), "0|2"))
+
+@test
+AN_ACTOR_IS_NOT_GIVEN_A_SCRIPT_THAT_WAS_REFUSED() = on_both(h ->
+    assert_eq(told(h, FromActor + "f() = 1"), "0|")
+    assert(told(h, "f() = 2\nactor A\n    on hi(self) = nobody_has_this\n").starts_with("1|"))
+    assert(told(h, "f() = = 3").starts_with("1|"))
+    assert_eq(told(h, "actor A\n    on hi(self) = f()\nprint(await ask(spawn(A).hi))"), "0|1"))
+
+// A host may well call every script it hands over the same, and the line quoted is still the one the
+// handler is on.
+@test
+AN_ACTORS_FAULT_QUOTES_THE_SCRIPT_IT_WAS_DECLARED_IN() = on_both(h ->
+    assert_eq(told(h, FromActor + "print(\"the first script\")\nprint(\"has lines of its own\")\nprint(\"four of them\")"), "0|the first script|has lines of its own|four of them")
+
+    val said = told(h, "actor A\n    on f(self) =\n        assert(false, \"broken\")\nawait ask(spawn(A).f)")
+
+    assert(said.starts_with("1|") && said.contains("host.sl:3:") && said.contains("assert(false, \"broken\")"), said))
+
+// -- a file a script imports -----------------------------------------------------------------------------
+
+// Run `go` with a directory holding `worker.sl`, which declares an actor and a class of its own.
+private with_worker(go: (string, *Embedded) -> unit) = watched(() ->
+    val dir = libuv.mkdtemp_sync("/tmp/slate-actor-XXXXXX").unwrap()
+    val file = s"${dir}/worker.sl"
+
+    libuv.write_file_sync(file, "class Note\n    var text\nprefix() = \"worker \"\nexport actor Worker\n    on hi(self, n: string) = Note(prefix() + n).text\nexport var made = 0\n".bytes).unwrap()
+
+    val h = embed_new(0)
+
+    go(file, h)
+    embed_free(h)
+    scrub(dir))
+
+@test
+AN_ACTOR_DECLARED_IN_AN_IMPORTED_FILE_IS_SPAWNED_FROM_ANY_SCRIPT() = with_worker((file, h) ->
+    assert_eq(told(h, FromActor + "print(1)"), "0|1")
+    assert_eq(told(h, s"import { Worker } from \"${file}\"\nprint(await ask(spawn(Worker).hi, \"a\"))"), "0|worker a")
+    assert_eq(told(h, "print(await ask(spawn(Worker).hi, \"b\"))"), "0|worker b")
+    assert_eq(told(h, s"import { Worker as W } from \"${file}\"\nprint(await ask(spawn(W).hi, \"c\"))"), "0|worker c"))
+
+// **The class decides and not the name**: a script may import an actor under another name and declare
+// one of its own under the first.
+@test
+AN_ACTOR_OF_AN_IMPORTED_FILE_IS_NOT_THE_SCRIPTS_OWN_OF_THE_SAME_NAME() = with_worker((file, h) ->
+    val both = s"import { Worker as Theirs } from \"${file}\"\nprefix() = \"mine \"\nactor Worker\n    on hi(self, n) = prefix() + n\nprint(await ask(spawn(Theirs).hi, \"a\"), await ask(spawn(Worker).hi, \"b\"))"
+
+    assert_eq(told(h, FromActor + both), "0|worker a mine b")
+
+    // The same in a program that is no handle's.
+    assert_eq(out(FromActor + both), "worker a mine b"))
+
+// An import that faults ends its script before the entry file has begun, so nothing it declares is the
+// handle's; what it had imported by then is, and a later script may use it.
+@test
+AN_ACTOR_IS_NOT_GIVEN_A_SCRIPT_WHOSE_IMPORT_FAULTED() = with_worker((file, h) ->
+    val broken = replace_all(file, "worker.sl", "broken.sl")
+
+    libuv.write_file_sync(broken, "export val x = [1][7].y\n".bytes).unwrap()
+    assert(told(h, s"import { Worker } from \"${file}\"\nimport { x } from \"${broken}\"\nactor Never\n    on f(self) = 1").starts_with("1|"))
+    assert_eq(told(h, FromActor + "actor A\n    on f(self) = 1\nprint(await ask(spawn(A).f))"), "0|1")
+    assert_eq(told(h, s"import { Worker } from \"${file}\"\nprint(await ask(spawn(Worker).hi, \"a\"))"), "0|worker a"))
+
+// -- being ended while it is made -------------------------------------------------------------------------
+
+private val Forever: string = "forever() =\n    while true\n        1\n"
+
+private cancel_after(h: *Embedded, ms: u32)
+    libuv.sleep(ms)
+    embed_cancel(h)
+
+// Run a program while another thread cancels its handle after `ms`: the run comes back cancelled, and
+// the handle runs the next one.
+private cancelled_after(h: *Embedded, ms: u32, program: string)
+    val t = libuv.thread(() -> cancel_after(h, ms)).expect("the thread started")
+    val code = handed(h, program)
+
+    t.join().expect("the thread ended")
+
+    // A cancel that arrives when the run is over is the next one's.
+    if embed_outcome(h) == OutcomeCancelled
+        assert_eq(code, 1, program)
+        assert(said_by(h).contains("cancelled by its host"), said_by(h))
+        assert(!said_by(h).contains("actor"), s"and nothing is said of the actor: ${said_by(h)}")
+    else
+        assert_eq(code, 0, said_by(h))
+        assert_eq(handed(h, "1"), 1)
+        assert_eq(embed_outcome(h), OutcomeCancelled)
+
+    assert_eq(told(h, "print(1)"), "0|1", "and the handle goes on")
+end cancelled_after
+
+// The same, of a program that cannot end by itself.
+private must_cancel(h: *Embedded, program: string)
+    val t = libuv.thread(() -> cancel_after(h, 60)).expect("the thread started")
+    val code = handed(h, program)
+
+    t.join().expect("the thread ended")
+    assert_eq(code, 1, program)
+    assert_eq(embed_outcome(h), OutcomeCancelled, said_by(h))
+    assert(said_by(h).contains("cancelled by its host"), said_by(h))
+    assert_eq(told(h, "print(1)"), "0|1", "and the handle goes on")
+end must_cancel
+
+@test
+A_CANCEL_ENDS_AN_ACTOR_WHOSE_CONSTRUCTOR_NEVER_DOES() = on_both(h ->
+    must_cancel(h, FromActor + Forever + "actor Slow\n    var n = forever()\n    on hi(self) = 1\nspawn(Slow)\nprint(\"never\")")
+
+    // From a script after the one that declares it, and where the program would catch what became of it.
+    must_cancel(h, "try\n    spawn(Slow)\ncatch e\n    print(e.message)\nprint(\"never\")"))
+
+// The cancel reaches the actor in the middle, and that one passes it on.
+@test
+A_CANCEL_ENDS_AN_ACTOR_BEING_MADE_BY_AN_ACTOR_BEING_MADE() = on_both(h ->
+    must_cancel(h, FromActor + Forever + "actor Inner\n    var n = forever()\nactor Middle\n    var kid = spawn(Inner)\nactor Outer\n    var kid = spawn(Middle)\nspawn(Outer)"))
+
+@test
+A_CANCEL_ENDS_AN_ACTOR_BEING_MADE_BY_ANOTHERS_HANDLER() = on_both(h ->
+    must_cancel(h, FromActor + Forever + "actor Inner\n    var n = forever()\nactor Outer\n    on go(self) = spawn(Inner)\nawait ask(spawn(Outer).go)"))
+
+// An imported file runs in full on the actor's thread, and may be asleep on the actor's own loop.
+@test
+A_CANCEL_ENDS_AN_ACTOR_WAITING_FOR_A_FILE_ITS_PROGRAM_IMPORTS() = with_worker((file, h) ->
+    val sleepy = replace_all(file, "worker.sl", "sleepy.sl")
+
+    // It sleeps only where it is loaded a second time, there being a file to say it was before.
+    libuv.write_file_sync(sleepy, s"import { existsSync, writeFileSync } from slate:fs\nval again = existsSync(\"${file}.seen\")\nwriteFileSync(\"${file}.seen\", \"\")\nif again then await sleep(3600000)\nexport val ready = 1\n".bytes).unwrap()
+    must_cancel(h, FromActor + s"import { ready } from \"${sleepy}\"\nactor A\n    on f(self) = 1\nspawn(A)"))
+
+// A limit ends one too, an actor having a copy of it, and that is a fault of the spawn.
+@test
+A_STEP_LIMIT_ENDS_AN_ACTOR_WHOSE_CONSTRUCTOR_NEVER_DOES() = on_both(h ->
+    embed_set_step_limit(h, 20000)
+    assert_eq(handed(h, FromActor + Forever + "actor Slow\n    var n = forever()\nspawn(Slow)"), 1)
+    assert_eq(embed_outcome(h), OutcomeFailed)
+    assert(said_by(h).contains("stopped after 20000 steps"), said_by(h)))
+
+// **The cancel arrives at every point of a spawn there is**: before the thread has a VM, while it reads
+// the program, while it makes the actor, as it says it has started and just after.
+@test
+A_CANCEL_ARRIVING_AT_ANY_MOMENT_OF_AN_ACTORS_START_ENDS_THE_RUN() = on_both(h ->
+    assert_eq(told(h, FromActor + Forever + "actor Quick\n    var n = 1\n    on hi(self) = self.n\nactor Kid\n    var kid = spawn(Quick)\n    on hi(self) = 1"), "0|")
+
+    for i in 0..<12
+        cancelled_after(h, u32(i / 2), "for i in 0..<4\n    spawn(Kid)")
+        cancelled_after(h, u32(i / 2), "val k = spawn(Kid)\nawait ask(k.hi)"))
+
+// A constructor that faults leaves the actors it had spawned with nobody to ask them for anything.
+@test
+AN_ACTOR_THAT_COULD_NOT_BE_MADE_TAKES_THE_ONES_IT_SPAWNED_WITH_IT() = on_both(h ->
+    val said = told(h, FromActor + Forever + "actor Busy\n    on spin(self) = forever()\nactor Bad\n    var kid = spawn(Busy)\n    var sent = send(kid.spin)\n    var timer = setInterval(() -> 1, 5)\n    var broken = assert(false, \"no\")\nspawn(Bad)")
+
+    assert(said.starts_with("1|") && said.contains("no"), said)
+    assert_eq(told(h, "print(1)"), "0|1"))
+
+// What an actor asks of its own as it is being made is answered once it has been.
+@test
+AN_ACTOR_ASKED_SOMETHING_BY_A_CONSTRUCTOR_ANSWERS_IT() = on_both(h ->
+    assert_eq(told(h, FromActor + "actor Hand\n    on hi(self) = \"hand\"\nactor Boss\n    var kid = spawn(Hand)\n    var said = ask(kid.hi)\n    async on hi(self) = await self.said\nprint(await ask(spawn(Boss).hi))"), "0|hand"))
+
+// Each actor that spawned as it was made had taken a place in the table it never gave back.
+@test
+AN_ACTOR_SPAWNING_AS_IT_IS_MADE_TAKES_ONE_PLACE_AND_GIVES_IT_BACK() = watched(() ->
+    val h = embed_new(0)
+
+    assert_eq(told(h, FromActor + "actor Hand\n    on hi(self) = 1\nactor Boss\n    var kid = spawn(Hand)\n    on places(self) = 1"), "0|")
+    assert_eq(told(h, "val b = spawn(Boss)\nval p = await ask(b.places)"), "0|")
+
+    // The handle's own, and one for each of the two actors.
+    assert_eq(places_of(h), 1usize + 1usize)
+    embed_free(h))
+
+// How many places the process's table has for this handle and the actors it spawned.
+private places_of(h: *Embedded) -> usize
+    val own = if h.vm.inbox.is_some() then 1usize else 0usize
+
+    own + h.vm.spawned.len()
+end places_of
+
+// -- being ended by a handle that is freed ---------------------------------------------------------------
+
+// Run a program that leaves an actor working, on a handle of each kind, and free it without a cancel.
+private freed_with(program: string)
+    watched(() ->
+        val h = embed_new(0)
+
+        embed_set_manual_loop(h, 1)
+        assert_eq(handed(h, FromActor + Forever + program), 0, said_by(h))
+        libuv.sleep(20)
+        embed_free(h)
+
+        val r = embed_new_restricted(0)
+
+        assert_eq(allowed(r, "slate:actor"), 0)
+        embed_set_manual_loop(r, 1)
+        assert_eq(handed(r, FromActor + Forever + program), 0, said_by(r))
+
+        // At once, where the first had time to get going.
+        embed_free(r))
+end freed_with
+
+@test
+FREEING_A_HANDLE_ENDS_AN_ACTOR_NOBODY_CANCELLED() =
+    freed_with("actor Busy\n    on spin(self) = forever()\nval b = spawn(Busy)\nsend(b.spin)")
+
+@test
+FREEING_A_HANDLE_ENDS_AN_ACTOR_THAT_IS_ASLEEP_OR_KEEPS_A_TIMER() =
+    freed_with("actor Asleep\n    async on nap(self) = await sleep(3600000)\n    on tick(self) = setInterval(() -> 1, 5)\nval a = spawn(Asleep)\nval b = spawn(Asleep)\nsend(a.nap)\nsend(b.tick)")
+
+@test
+FREEING_A_HANDLE_ENDS_AN_ACTOR_OF_AN_ACTOR() =
+    freed_with("actor Inner\n    on spin(self) = forever()\nactor Middle\n    var kid = spawn(Inner)\n    on go(self) = send(self.kid.spin)\nactor Outer\n    var kid = spawn(Middle)\n    on go(self) = send(self.kid.go)\nval b = spawn(Outer)\nsend(b.go)")
+
+// The actor in the middle has been asked to stop, and is waiting for its own to.
+@test
+FREEING_A_HANDLE_ENDS_AN_ACTOR_WHOSE_SPAWNER_IS_ALREADY_WAITING_FOR_IT() =
+    freed_with("import { stop } from slate:actor\nactor Inner\n    on spin(self) = forever()\nactor Outer\n    var kid = spawn(Inner)\n    on go(self) = send(self.kid.spin)\nval b = spawn(Outer)\nsend(b.go)\nstop(b)")
+
+// A detached actor outlives the script that spawned it, and not the handle.
+@test
+FREEING_A_HANDLE_ENDS_A_DETACHED_ACTOR() = on_both(h ->
+    assert_eq(told(h, FromActor + Forever + "actor Busy\n    on spin(self) = forever()\nval b = spawn(Busy)\ndetach(b)\nsend(b.spin)"), "0|")
+    assert_eq(told(h, "print(1)"), "0|1"))
+
+@test
+FREEING_A_HANDLE_FINDS_AN_ACTOR_THAT_HAS_JUST_ENDED() = watched(() ->
+    for i in 0..<20
+        val h = embed_new(0)
+
+        embed_set_manual_loop(h, 1)
+        assert_eq(handed(h, FromActor + "import { stop } from slate:actor\nactor A\n    on f(self) = 1\nval a = spawn(A)\nval b = spawn(A)\nsend(b.f)\nstop(a)\nstop(b)"), 0, said_by(h))
+        libuv.sleep(u32(i % 4))
+        embed_free(h))
+
+// -- being ended with the run ------------------------------------------------------------------------------
+
+// An actor an earlier script left working is ended with whichever run is stopped, the loop being one.
+@test
+A_STOPPED_RUN_ENDS_AN_ACTOR_AN_EARLIER_SCRIPT_DETACHED() = on_both(h ->
+    assert_eq(told(h, FromActor + Forever + "actor Busy\n    on spin(self) = forever()\nval b = spawn(Busy)\ndetach(b)\nsend(b.spin)"), "0|")
+    must_cancel(h, "forever()")
+    assert_eq(h.vm.spawned.len(), 0usize)
+    embed_set_step_limit(h, 20000)
+    assert_eq(handed(h, "val c = spawn(Busy)\nsend(c.spin)\nforever()"), 1)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+    assert_eq(h.vm.spawned.len(), 0usize))
+
+@test
+A_CANCEL_ENDS_AN_ACTOR_OF_AN_ACTOR() = on_both(h ->
+    must_cancel(h, FromActor + Forever + "actor Inner\n    on spin(self) = forever()\nactor Outer\n    var kid = spawn(Inner)\n    async on go(self) = await ask(self.kid.spin)\nawait ask(spawn(Outer).go)"))

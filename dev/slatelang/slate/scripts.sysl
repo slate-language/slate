@@ -1,0 +1,199 @@
+module dev.slatelang.slate
+
+import sh.sysl.parsing.{Source, source_of}
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// The programs a unit was compiled from, and how an actor's VM is given them.
+//
+// **An actor runs the program that declares it, over again, on a thread of its own**: every module
+// that program imports, and the declarations of its entry file. A program run whole is one entry
+// file. A session (`session.sysl`) is many, one after another in one shared scope, and an actor
+// declared in any of them may be spawned from any later one -- so what crosses is all of them, in
+// order, and the actor's VM is a session of its own over their declarations.
+//
+// **So an actor sees what its session's programs have DECLARED by the time it is spawned**, whichever
+// of them it was declared in itself, and a name declared twice is the later one -- which is what the
+// session's shared scope holds too. The actor's own class is the exception and has to be: `spawn` is
+// handed a class rather than a name, so it is taken from the program and the file that class was
+// written in, whatever has taken its name since.
+
+// One program, as its files stand in `Unit.sources`: the entry first, then everything it imports.
+struct Script
+    first: usize
+    past: usize
+
+    // Whether its entry file declares anything. One that does not has nothing to give an actor, and
+    // is not sent.
+    declares: bool
+
+struct Scripts
+    each: Buf[Script]
+
+    // The scope a session's programs share, null for a program run whole. **Rooted by the session**
+    // (`begin_session`) for as long as the unit lives.
+    top: *EnvObj
+
+    // In an actor's VM, every name the spawning session had bound at its top level: its `val`s, and
+    // what its host registered, are names a program may use and are not bound here.
+    unseen: Buf[string]
+
+no_scripts() -> Scripts = Scripts(buf(), null, buf())
+
+// Record the program whose files start at `first`, the last of them being the last in the unit.
+note_script(u: *Unit, first: usize, prog: Program)
+    var declares = false
+
+    for i in 0..<prog.decls.len()
+        if prog.decls[i] then declares = true
+
+    u.scripts.each.push(Script(first, u.sources.len(), declares))
+end note_script
+
+// Which program the file at `src` belongs to: the one it is the entry of, or else the first to import
+// it. **Imports are found by NAME**, a module being compiled once and imported by any number of them.
+private script_of(u: *Unit, src: usize) -> Option[usize]
+    for i in 0..<u.scripts.each.len()
+        if u.scripts.each[i].first == src then return Some(i)
+
+    for i in 0..<u.scripts.each.len()
+        for j in u.scripts.each[i].first + 1..<u.scripts.each[i].past
+            if u.sources[j].name == u.sources[src].name then return Some(i)
+
+    None
+end script_of
+
+// Everything an actor's VM needs to have this VM's declarations, written out for its thread, where
+// the actor's class was written in the file at `src`. Nothing where no program here has that file.
+encode_scripts(src: usize) -> Option[Buf[u8]]
+    val u = running_unit()
+
+    if src >= u.sources.len() then return None
+
+    val mine = script_of(u, src) match
+        Some(i) -> i
+        None -> return None
+
+    var sent: Buf[usize] = buf()
+    var which: usize = 0
+
+    for i in 0..<u.scripts.each.len()
+        if i == mine then which = sent.len()
+        if i == mine || u.scripts.each[i].declares then sent.push(i)
+
+    val names = if current().is_actor then u.scripts.unseen else names_in(u.scripts.top)
+    var out: Buf[u8] = buf()
+
+    put_usize(&out, if u.scripts.top == null then 0 else 1)
+    put_usize(&out, which)
+    put_text(&out, u.sources[src].name)
+    put_usize(&out, names.len())
+
+    for i in 0..<names.len()
+        put_text(&out, names[i])
+
+    put_usize(&out, sent.len())
+
+    for i in 0..<sent.len()
+        val file = u.sources[u.scripts.each[sent[i]].first]
+
+        put_text(&out, file.name)
+        put_text(&out, from_utf8_unchecked(file.bytes))
+
+    Some(out)
+end encode_scripts
+
+// Every name a scope holds itself, its parent's left out.
+private names_in(scope: *EnvObj) -> Buf[string]
+    var found: Buf[string] = buf()
+
+    if scope == null then return found
+
+    var walk = scope.names.walk()
+
+    loop
+        walk.next() match
+            None -> break
+            Some(pair) -> found.push(pair.0)
+
+    found
+end names_in
+
+// Give this VM the declarations `encode_scripts` wrote, and answer the class `name` stands for in the
+// file it was written in, held as a root -- or the complaint where that could not be done.
+//
+// **A program that is not the actor's own may fail to load and the actor still starts**, without
+// whatever that one had left to declare: a class worked out from a top-level `val`, which is not
+// bound here, says nothing about an actor declared somewhere else.
+load_scripts(w: *Wire, name: string) -> Result[Value, string]
+    val session = w.count() != 0
+    val which = w.count()
+    val file = w.text()
+    var unseen: Buf[string] = buf()
+
+    for _ in 0..<w.count()
+        unseen.push(w.text())
+
+    val count = w.count()
+    var cls: Option[Value] = None
+
+    if !session
+        val complaint = load_declarations(source_of(w.text(), w.text()))
+
+        if complaint != "" then return Err(complaint)
+
+        cls = declared_in_file(file, name, 0, 0)
+    else
+        var s = program_session()
+
+        open_session(&s)
+        running_unit().scripts.unseen = unseen
+        current().entry_effects = unseen
+
+        for i in 0..<count
+            val modules = running_unit().modules.len()
+            val scopes = current().module_scopes.len()
+            val complaint = add_declarations(&s, source_of(w.text(), w.text()))
+
+            if complaint != "" && (i == which || halted(current())) then return Err(complaint)
+            if i == which then cls = declared_in_file(file, name, modules, scopes)
+    end if
+
+    cls match
+        Some(c) -> Ok(c)
+        None -> Err(s"`${name}` is not an actor this program declares")
+end load_scripts
+
+// The declaration `name` is in `file`, among the modules from `first` on, whose scopes start at
+// `scope`. **Held**, a later program being free to take the name.
+private declared_in_file(file: string, name: string, first: usize, scope: usize) -> Option[Value]
+    val v = current()
+    val u = running_unit()
+    var i = v.module_scopes.len()
+
+    loop
+        if i == scope then return None
+
+        i -= 1
+
+        if u.module_paths[first + i - scope] == file
+            val found = declaration_in(v.module_scopes[i], name)
+
+            found match
+                Some(c) -> hold(c)
+                None -> ()
+
+            return found
+    end loop
+end declared_in_file
+
+// Note, for the check of a program in an actor's VM, the names its session has and this VM does not.
+// The program was checked where it ran, and may use any of them.
+//
+// Not `private`: `check.sysl` is the caller.
+note_unseen(env: *TypeEnv)
+    val unseen = running_unit().scripts.unseen
+
+    for i in 0..<unseen.len()
+        note_type(env, unseen[i], type_of(Any))
+end note_unseen
