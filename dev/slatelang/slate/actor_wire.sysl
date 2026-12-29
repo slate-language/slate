@@ -78,6 +78,9 @@ const NoteReject: u8 = 2u8
 const NoteStop: u8 = 3u8
 const NoteDied: u8 = 4u8
 
+// A line an actor printed, which is on the mailbox's `lines` and never among its messages.
+const NoteLine: u8 = 5u8
+
 // -- what the two threads share ----------------------------------------------------------------------
 
 // One message, and the list it is a node of.
@@ -90,7 +93,8 @@ const NoteDied: u8 = 4u8
 // complete the moment the note is on the list.
 //
 // Safe to share: a note is filled in by one thread before it is posted, and from then on `next` is
-// written only under the target box's `lock` and every other field only by the receiver.
+// written only under the target box's `lock`, until the receiver has taken the note off the list and it
+// is the receiver's alone, and every other field only by the receiver.
 @unchecked(Share)
 struct ActorNote
     next: Option[&sync ActorNote]
@@ -102,7 +106,8 @@ struct ActorNote
     data_len: usize
 
     // Where an answer goes: the actor that asked, and the request slot in its VM. `ticket_gen` is
-    // zero for a `send`, which is fire-and-forget and has nothing to answer.
+    // zero for a `send`, which is fire-and-forget and has nothing to answer. On a printed line, `reply_id`
+    // and `reply_gen` are the actor that printed it, which is told once it has been said.
     reply_id: usize
     reply_gen: usize
     ticket: usize
@@ -120,7 +125,8 @@ struct ActorBox
     lock: &sync libuv.Mutex
 
     // Told, with `lock` held, when the actor has started and when it is over: what its spawner waits on
-    // for either (`wait_for_actor`).
+    // for either (`wait_for_actor`). The actor itself waits on it for room to print in, and is told when
+    // there is some or when it is being ended (`actor_lines.sysl`).
     turn: &sync libuv.Cond
 
     // The queue, newest first. The drain reverses it, which is what makes delivery arrival order --
@@ -191,6 +197,20 @@ struct ActorBox
     // What its programs may reach, which is what the spawner's may: a restricted program allowed
     // actors is as restricted in each of them.
     fence: Confines
+
+    // Who spawned it, which is who says what it prints. Written before the thread is started and never
+    // again; nobody, for the program's own.
+    boss: usize
+    boss_gen: usize
+
+    // What the actors this one spawned have printed and it has not said, newest first: a queue beside the
+    // messages, so that it can be taken without them.
+    lines: Option[&sync ActorNote]
+
+    // How many bytes of what this actor itself printed its spawner has not said yet, and whether it is
+    // waiting for that to come down.
+    unsaid: usize
+    stalled: bool
 end ActorBox
 
 // End what an actor is running, from its spawner's thread, wherever it has got to: working, asleep on
@@ -206,33 +226,49 @@ private cancel_locked(box: &sync ActorBox)
 
     if box.halt != null then box.halt.store(1u32)
 
+    // One waiting for room to print in is told as well.
+    box.turn.broadcast()
+
     box.wake match
         Some(w) -> w.wake()
         None -> ()
 end cancel_locked
 
-// How long a spawner waits for an actor between two looks at its own cancel flag, in nanoseconds.
-private const LookEvery: u64 = 5000000
+// How long a spawner waits for an actor between two looks at its own cancel flag and at what its actors
+// have printed, in nanoseconds.
+//
+// Not `private`: an actor waiting for room to print in looks as often (`actor_lines.sysl`).
+const LookEvery: u64 = 5000000
 
 // Wait until an actor has started, or is over where `over` asks for that.
 //
 // **A cancel of the VM that waits is passed on to the actor it waits for**, and the wait goes on: the
 // actor ends at its next step, which is what ends the wait. An actor waiting in here for one of its
 // own does the same, so a cancel goes down through as many as there are.
-wait_for_actor(v: *Vm, box: &sync ActorBox, over: bool)
-    box.lock.lock()
-
+//
+// **The lines this VM's actors print are said all the while** where `aloud` is set: the one waited for
+// may itself be waiting for room to print in. Everything it printed before it started, or before it was
+// over, has been said when this returns.
+wait_for_actor(v: *Vm, box: &sync ActorBox, over: bool, aloud: bool)
     loop
-        if box.dead || (box.started && !over) then break
-        if !box.ending && v.steps.cancel.load() != 0u32 then cancel_locked(box)
+        box.lock.lock()
 
-        // Out of time is another look, and so is a wake nobody sent.
-        box.turn.timed_wait(box.lock, LookEvery) match
-            Ok(_) -> ()
-            Err(_) -> ()
+        val there = box.dead || (box.started && !over)
+
+        if !there
+            if !box.ending && v.steps.cancel.load() != 0u32 then cancel_locked(box)
+
+            // Out of time is another look, and so is a wake nobody sent.
+            box.turn.timed_wait(box.lock, LookEvery) match
+                Ok(_) -> ()
+                Err(_) -> ()
+
+        box.lock.unlock()
+
+        // With no lock held, saying a line taking the time it takes.
+        if aloud then say_arrived(v)
+        if there then break
     end loop
-
-    box.lock.unlock()
 end wait_for_actor
 
 // -- raw blocks ----------------------------------------------------------------------------------

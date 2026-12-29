@@ -515,7 +515,14 @@ js_runtime_actor() -> string = raw"""
             open: 0,
             holder: null,
 
-            port: null
+            port: null,
+
+            // Where this worker's lines go: its port still, once it has been asked to stop and `port` is
+            // gone, a timer it left running being free to print.
+            says: null,
+
+            // How many bytes of them the main thread has not written yet, which both threads count in.
+            unsaid: null
         }
 
         const DEFAULT_MAILBOX = 65536
@@ -597,6 +604,9 @@ js_runtime_actor() -> string = raw"""
         // -- what arrives ------------------------------------------------------------------------------
 
         const arrived = (m) => {
+            // An actor that has run down takes nothing more.
+            if (ME.id !== null && ACT.port === null) return
+
             // **Held while this worker's modules are loading**, and delivered in order once it is
             // serving. Only the two a worker itself answers are queued: a reply or an ack belongs to
             // something this side already started and can be settled at once.
@@ -785,9 +795,11 @@ js_runtime_actor() -> string = raw"""
             runDown()
         }
 
-        // **`stop` is orderly**: the actor takes no new messages, finishes the ones it has, and closes
-        // its port -- after which the worker's own loop runs down and it exits. An actor holding a
-        // timer holds the program open, which is the interpreter's answer to the same question.
+        // **`stop` is orderly**: the actor takes no new messages, finishes the ones it has, and lets go
+        // of its port -- after which the worker's own loop runs down and it exits. An actor holding a
+        // timer holds the program open, which is the interpreter's answer to the same question, and what
+        // that timer prints still goes through the port: **node's is unref'd and not closed**, a closed
+        // one losing it. A page's worker has no loop to run down and is closed.
         const runDown = () => {
             if (!ACT.stopping || ACT.busy > 0) return
             if (ACT.port === null) return
@@ -805,7 +817,8 @@ js_runtime_actor() -> string = raw"""
             }
 
             try {
-                going.close()
+                if (typeof going.unref === "function") going.unref()
+                else going.close()
             } catch (e) {
                 // A port a host has already taken away needs no closing.
             }
@@ -844,7 +857,8 @@ js_runtime_actor() -> string = raw"""
                 return
             }
 
-            const options = { workerData: { $slateActor: { id: id, name: name, args: args } } }
+            const unsaid = unsaidCount()
+            const options = { workerData: { $slateActor: { id: id, name: name, args: args, unsaid: unsaid } } }
 
             // **`heap` is node's `maxOldGenerationSizeMb`**, which is the nearest thing a JavaScript
             // host has to the interpreter's per-actor heap ceiling. A page has no such knob at all.
@@ -863,7 +877,7 @@ js_runtime_actor() -> string = raw"""
                 return
             }
 
-            adopt(id, w, how)
+            adopt(id, w, unsaid)
         }
 
         // A page's worker, which is the same bundle reached as a URL where the script had one and as
@@ -891,13 +905,15 @@ js_runtime_actor() -> string = raw"""
             w.onmessage = (ev) => fromWorker(id, ev.data)
             w.onerror = (ev) => pretendDied(id, String(ev && ev.message ? ev.message : ev))
 
-            ACT.kids.set(id, { worker: w, detached: false, dead: false, asked: false, fault: null, page: true })
-            w.postMessage({ k: "start", id: id, name: name, args: args })
+            const unsaid = unsaidCount()
+
+            ACT.kids.set(id, { worker: w, detached: false, dead: false, asked: false, fault: null, page: true, unsaid: unsaid })
+            w.postMessage({ k: "start", id: id, name: name, args: args, unsaid: unsaid })
             flushQueued(id)
         }
 
-        const adopt = (id, w, how) => {
-            const kid = { worker: w, detached: false, dead: false, asked: false, fault: null, page: false }
+        const adopt = (id, w, unsaid) => {
+            const kid = { worker: w, detached: false, dead: false, asked: false, fault: null, page: false, unsaid: unsaid }
 
             ACT.kids.set(id, kid)
 
@@ -939,6 +955,8 @@ js_runtime_actor() -> string = raw"""
         }
 
         const fromWorker = (src, m) => {
+            if (m.k === "line") { sayFor(ACT.kids.get(src), m.line); return }
+
             if (m.k === "died") {
                 const kid = ACT.kids.get(src)
 

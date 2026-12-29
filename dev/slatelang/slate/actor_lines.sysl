@@ -1,0 +1,278 @@
+module dev.slatelang.slate
+
+import sh.sysl.kairos.{Once, Until}
+import sysl.buf.{Buf, buf}
+import sysl.time.micros
+
+// Where a printed line goes, and how an actor's reaches the program that spawned it.
+//
+// **An actor's line comes out where its program's own do.** An actor has no output of its own: each
+// line it prints is posted to its spawner's mailbox, and the spawner says it as if it had printed it --
+// which, for a spawner that is an actor too, is to post it on to its own. So a host's output function
+// is only ever called by the thread that is using the handle.
+//
+// **Lines stand on a list of their own in the mailbox** (`ActorBox.lines`) and are said before the
+// notes taken with them, so a line is out before the answer, the death or the fault its actor sent
+// after it. The list of their own is what lets a spawner that is standing still, waiting for an actor
+// to start or to end, take the lines and leave the messages for its loop.
+//
+// **What an actor has printed and its spawner has not said is bounded** (`MostUnsaid`), and past the
+// bound the actor waits. The wait cannot be for ever: a spawner says lines on every turn of its loop
+// and all through `wait_for_actor`, which are the two places it stands still in, and an actor waiting
+// to post lines of its own is waiting for a spawner of which the same is true, up to the program. A
+// cancel ends the wait, and the line with it.
+
+// The most memory an actor's lines may take between being printed and being said. **A line longer than
+// that goes alone**, once everything printed before it has been said.
+const MostUnsaid: usize = 1048576
+
+// What a line takes beside its text: the note, and what the allocator keeps about two blocks.
+private const LineRoom: usize = 128
+
+// The lines a VM has taken off its mailbox and not said yet, oldest first, `at` being the next.
+//
+// **The VM's and not a local**, because saying a line may call the host, and the host may run slate
+// again: whatever says a line then says these first.
+//
+// Not `private`: `vm_state.sysl` names it in `Vm`.
+struct LineQueue
+    notes: Buf[&sync ActorNote]
+    at: usize
+end LineQueue
+
+no_lines() -> LineQueue = LineQueue(buf(), 0)
+
+// Say one line on this VM: what `print` does with its own, and what a spawner does with an actor's.
+//
+// **A line is handed on or kept, and never both**: a program that prints for as long as it runs would
+// otherwise be holding everything it had ever said, outside its heap and out of its limit.
+say_line(v: *Vm, line: string)
+    if v.is_actor
+        send_line(v, line)
+    elif v.live_output
+        v.live_sink(line)
+
+        // stdout is the host's where the program is restricted, and the line did not go there.
+        if !v.fence.on then flush()
+    else
+        v.output.push(line)
+end say_line
+
+// -- the actor's side ------------------------------------------------------------------------------
+
+// Post a line to whoever spawned this actor, once there is room for it.
+private send_line(v: *Vm, line: string)
+    val mine = v.inbox match
+        Some(b) -> b
+        None -> return
+
+    val cost = line.bytes.len + LineRoom
+
+    if !room_for(mine, cost) then return
+
+    var note = note_of(NoteLine, block_of_text(line), line.bytes.len)
+
+    note.reply_id = mine.id
+    note.reply_gen = mine.gen
+
+    val posted = actor_box_at(mine.boss, mine.boss_gen) match
+        Some(b) -> post_line(b, note)
+        None -> false
+
+    if !posted
+        drop_block(note.data)
+        now_said(mine, cost)
+end send_line
+
+// Wait until this actor may have `cost` more bytes unsaid, and count them; `false` where it is being
+// ended instead.
+//
+// **An actor that had to wait goes on at half the bound**, rather than being woken for every line its
+// spawner says.
+private room_for(mine: &sync ActorBox, cost: usize) -> bool
+    mine.lock.lock()
+
+    loop
+        val most = if mine.stalled then MostUnsaid / 2 else MostUnsaid
+
+        if mine.ending || mine.unsaid == 0 || mine.unsaid + cost <= most then break
+
+        // A spawner waiting for this very actor is told, rather than finding out at its next look.
+        if !mine.stalled
+            mine.stalled = true
+            mine.turn.broadcast()
+
+        mine.turn.timed_wait(mine.lock, LookEvery) match
+            Ok(_) -> ()
+            Err(_) -> ()
+    end loop
+
+    val going = !mine.ending
+
+    mine.stalled = false
+
+    if going then mine.unsaid += cost
+
+    mine.lock.unlock()
+    going
+end room_for
+
+// Put a line on a mailbox and wake it, answering whether there was anybody to take it.
+private post_line(target: &sync ActorBox, note: &sync ActorNote) -> bool
+    target.lock.lock()
+
+    val there = !target.dead
+
+    if there
+        note.next = target.lines
+        target.lines = Some(note)
+
+        // Under the lock, for `post_note`'s reason.
+        target.wake match
+            Some(w) -> w.wake()
+            None -> ()
+
+    target.lock.unlock()
+    there
+end post_line
+
+// -- the spawner's side ----------------------------------------------------------------------------
+
+// `cost` bytes of an actor's lines are no longer waiting to be said.
+private now_said(box: &sync ActorBox, cost: usize)
+    box.lock.lock()
+    box.unsaid -= cost
+
+    if box.stalled && box.unsaid <= MostUnsaid / 2 then box.turn.broadcast()
+
+    box.lock.unlock()
+end now_said
+
+// Take the lines that have arrived in this VM's mailbox and say them, leaving its messages where they
+// are.
+say_arrived(v: *Vm)
+    val box = v.inbox match
+        Some(b) -> b
+        None -> return
+
+    box.lock.lock()
+
+    val here = box.lines
+
+    box.lines = None
+    box.lock.unlock()
+
+    say_lines(v, here)
+end say_arrived
+
+// Say the lines taken off a mailbox, and any taken before them.
+//
+// **A run that is being ended says no more**: what is left goes when the run is put away.
+say_lines(v: *Vm, here: Option[&sync ActorNote])
+    val taken = unlinked(here)
+    var i = taken.len()
+
+    // The list is newest first.
+    while i > 0
+        i -= 1
+        v.lines.notes.push(taken[i])
+
+    loop
+        if v.lines.at >= v.lines.notes.len() then break
+        if v.steps.stopping != NotStopping || v.steps.cancel.load() != 0u32 then return
+
+        val note = v.lines.notes[v.lines.at]
+
+        v.lines.at += 1
+        say_line(v, text_of_block(note.data, note.data_len))
+        drop_block(note.data)
+
+        actor_box_at(note.reply_id, note.reply_gen) match
+            Some(b) -> now_said(b, note.data_len + LineRoom)
+            None -> ()
+    end loop
+
+    v.lines.notes.clear()
+    v.lines.at = 0
+end say_lines
+
+// Turn this VM's loop until nothing is left on it, once the program has nothing outstanding.
+//
+// **An actor that never stops printing must not hold the program open**, and its wakes would: a loop
+// that has been woken is not one with nothing left. So nobody wakes this one meanwhile, and what has
+// been printed is looked for instead.
+//
+// Not `private`: `drain_events_to` in `event.sysl` is the caller.
+run_out(v: *Vm)
+    // An actor's own mailbox is what a cancel wakes it through.
+    val apart = !v.is_actor && v.spawned.len() > 0
+
+    if apart then hear_mailbox(v, false)
+
+    loop
+        val more = loop_events().pass(if apart then Until(micros(long(LookEvery / 1000))) else Once)
+
+        if apart then say_arrived(v)
+        if !more || halted(v) then break
+    end loop
+
+    if apart then hear_mailbox(v, true)
+end run_out
+
+// Let other threads wake this VM's loop through its mailbox, or stop letting them. **What came while
+// nobody could is woken for as it is let again.**
+private hear_mailbox(v: *Vm, on: bool)
+    (v.inbox, v.inbox_note) match
+        (Some(box), Some(mail)) ->
+            box.lock.lock()
+            box.wake = if on then Some(mail.note.waker()) else None
+
+            if box.head.is_some() || box.lines.is_some()
+                box.wake match
+                    Some(w) -> w.wake()
+                    None -> ()
+
+            box.lock.unlock()
+        _ -> ()
+end hear_mailbox
+
+// Close a mailbox for good and give back what nobody took from it: every note posted from here on is
+// refused.
+empty_mailbox(v: *Vm, box: &sync ActorBox)
+    box.lock.lock()
+    box.dead = true
+
+    val notes = box.head
+    val lines = box.lines
+
+    box.head = None
+    box.lines = None
+    box.queued = 0
+    box.lock.unlock()
+
+    drop_notes(unlinked(notes), 0)
+    drop_notes(unlinked(lines), 0)
+    drop_notes(v.lines.notes, v.lines.at)
+    v.lines = no_lines()
+end empty_mailbox
+
+private drop_notes(notes: Buf[&sync ActorNote], from: usize)
+    for i in from..<notes.len()
+        drop_block(notes[i].data)
+end drop_notes
+
+// A list taken off a mailbox, in its own order and with each note let go of the next: a chain of them
+// given back from one end would be given back one inside the other.
+private unlinked(list: Option[&sync ActorNote]) -> Buf[&sync ActorNote]
+    var out: Buf[&sync ActorNote] = buf()
+    var here = list
+
+    loop
+        here.take() match
+            Some(n) ->
+                here = n.next.take()
+                out.push(n)
+            None -> break
+
+    out
+end unlinked
