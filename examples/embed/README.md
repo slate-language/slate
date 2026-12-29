@@ -2,7 +2,9 @@
 
 `hello.c` is a C program with a `main` of its own that links slate as a static archive, runs slate
 programs through it, and calls a slate function with values it made. The archive and its header come
-from `sysl build-c`; the C API is `dev/slatelang/slate/embed.sysl`, `embed_values.sysl` and
+from `sysl build-c`. `untrusted.c` runs scripts it does not trust, each in a restricted handle with a
+heap limit, a step limit and a deadline (link it with `-lpthread` as well); `docs/library/embedding.md`
+§ Running a script you do not trust says what that does and does not protect a host from. The C API is `dev/slatelang/slate/embed.sysl`, `embed_values.sysl` and
 `embed_loop.sysl`, and the header they produce declares:
 
 ```c
@@ -221,8 +223,8 @@ LLVM as sysl's. The release ships the native form.
 
 **Each Linux release carries this already built**, as `libslate-<version>-linux-<arch>.tar.gz`: a
 prefix holding `lib/libslate.a`, `include/slate.h`, `LINK.txt` (the two lines of advice above, as
-`build-c` printed them) and `example/` (this file, `hello.c`, and `expected.txt`, what `hello`
-prints). The libraries `LINK.txt` names come from the distribution's `-dev` packages.
+`build-c` printed them) and `example/` (this file, `hello.c` and `untrusted.c`, and `expected.txt` and
+`expected-untrusted.txt`, what the two print). The libraries `LINK.txt` names come from the distribution's `-dev` packages.
 
 `scripts/embed-check.sh` does all of that and checks what `hello` prints; the release runs it, and
 `scripts/embed-check.sh --prefix <dir>` checks an unpacked tarball the same way.

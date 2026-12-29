@@ -422,6 +422,156 @@ What a limit does and does not cover:
 - **Not charged**: what an SQLite query does inside the database, a synchronous file operation however
   long the file, what a child process does, and the work of a host function.
 
+## Running a script you do not trust
+
+```c
+slate_vm * slate_new_restricted(size_t heap_bytes);
+int32_t slate_allow(slate_vm * h, uint8_t * name, size_t name_len);
+int32_t slate_deny(slate_vm * h, uint8_t * name, size_t name_len);
+void slate_seed(slate_vm * h, uint64_t n);
+```
+
+`slate_new_restricted(heap_bytes)` makes a handle whose programs can compute anything and touch nothing:
+no file, no socket, no other process, no environment, no screen, and not the process they run in. It is
+restricted for good. `heap_bytes` is the limit [Limits](#limits) describes, and `0` is 64 MiB. It answers
+null where `slate_new` does.
+
+| | On from the start | Off until you allow it |
+|---|---|---|
+| Globals | everything a program has without an import, `random`, timers and `sleep` included | `fetch` |
+| Modules | `slate:time`, `slate:regex`, `slate:url`, `slate:crypto`, `slate:jwt`, `slate:gzip`, `slate:brotli`, `slate:zstd` | every other built-in module |
+| From the disk | nothing | nothing: a `.sl` file, an asset, a package and a bundle are always refused |
+
+**A module or global slate gains later is off** until slate lists it as one that only computes.
+
+`slate_allow(vm, name, len)` lets the handle's programs have one more, named as they name it —
+`slate:fs`, or `fetch` — and `slate_deny` takes one away. Both answer `0`, or `1` with `slate_error`
+saying why: there is no such module, this build left it out, the handle is not restricted, or it has
+already run a program. Making values and registering functions first is fine.
+
+**Allowing a module allows what it can do**, which may be more than its name says:
+
+- `slate:process` can start any program and end yours. A child process is not restricted.
+- `slate:http` reads the files its program asks it to serve, and opens sockets. `slate:cluster` starts
+  processes.
+- `slate:actor` starts threads. Each actor is as restricted as the program that spawned it, and has a
+  heap and a step limit of its own.
+
+A program that asks for what it may not have fails as any program can, at the line that asked, and the
+handle goes on working:
+
+```text
+error: `slate:fs` is not allowed here -- the program running this script has not allowed it
+```
+
+**What a restricted program prints goes to the function `slate_on_output` installed.** With none
+installed it goes nowhere: stdout is yours.
+
+`slate_seed(vm, n)` makes `random()` answer the same numbers for the same `n`. It works on any handle,
+restricted or not, and may be called again at any time. `randomBytes` in `slate:crypto`, and the salt
+`argon2` makes, are never seeded.
+
+A whole host, which is `examples/embed/untrusted.c`. **Restriction alone bounds neither time nor
+memory**, so it sets a heap limit, a step limit and a deadline as well:
+
+```c
+#include "slate.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+struct watch {
+    slate_vm *vm;
+    int seconds;
+    int over;
+    pthread_mutex_t lock;
+    pthread_cond_t ended;
+};
+
+static void *watch_run(void *arg) {
+    struct watch *w = arg;
+    struct timespec until;
+    int late = 0;
+
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += w->seconds;
+    pthread_mutex_lock(&w->lock);
+
+    while (!w->over && !late)
+        late = pthread_cond_timedwait(&w->ended, &w->lock, &until) != 0;
+
+    if (!w->over) slate_cancel(w->vm);
+
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
+static void heard(uint8_t *line, size_t len, uint8_t *user) {
+    (void)user;
+    printf("script: %.*s\n", (int)len, (const char *)line);
+}
+
+static int32_t run_untrusted(const char *text, int seconds) {
+    slate_vm *vm = slate_new_restricted(16 * 1024 * 1024);
+
+    if (vm == NULL) return -1;
+
+    slate_deny(vm, (uint8_t *)"slate:time", 10);
+    slate_seed(vm, 42);
+    slate_on_output(vm, heard, NULL);
+    slate_set_step_limit(vm, 5000000);
+
+    struct watch w = { vm, seconds, 0, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER };
+    pthread_t watcher;
+
+    if (pthread_create(&watcher, NULL, watch_run, &w) != 0) {
+        slate_free(vm);
+        return -1;
+    }
+
+    slate_eval(vm, (uint8_t *)text, strlen(text), (uint8_t *)"script.sl", 9);
+
+    pthread_mutex_lock(&w.lock);
+    w.over = 1;
+    pthread_cond_signal(&w.ended);
+    pthread_mutex_unlock(&w.lock);
+    pthread_join(watcher, NULL); /* before the free: a cancel may not race it */
+
+    int32_t outcome = slate_outcome(vm);
+
+    if (outcome != SLATE_OUTCOME_FINISHED) fprintf(stderr, "%s", (const char *)slate_error(vm));
+
+    slate_free(vm);
+    return outcome;
+}
+
+int main(void) {
+    int32_t outcome = run_untrusted("print([1, 2, 3].map(n -> n * n).sum())", 5);
+
+    printf("finished: %s\n", outcome == SLATE_OUTCOME_FINISHED ? "yes" : "no");
+    return 0;
+}
+```
+
+**What it does not protect you from:**
+
+- **A bug in the interpreter, or in a C library under it.** A restricted script still reaches slate's
+  parser, OpenSSL, brotli, zstd and the regular expression engine, all in your process. Where a script
+  is likely to be an attack, run it in a process of its own that the operating system confines too.
+- **The functions you register.** A host function runs with all your program can do; its arguments are
+  the script's.
+- **Time inside one builtin.** A step limit is charged before the work and a cancel is seen after it.
+  One `argon2` may fill 4 GiB in all and one `pbkdf2` may run ten million rounds, a few seconds each, and
+  a larger one is refused. **`argon2` runs on a thread nothing can interrupt**, so `slate_free` waits for
+  one that has started.
+- **Memory outside the counted heap.** The thread's stack, the text and compiled code of programs, and a
+  compressor's working memory (up to about 100 MB in brotli, and 270 MB at zstd's highest levels) are not
+  in `heap_bytes`. A limit on the process is the bound on those.
+- **What it learns by computing.** The clock, the host's own time zone through `localZone`, and how long
+  things take are all there unless you deny `slate:time`; timers cannot be denied.
+- **What it prints.** Every line reaches your function, however many there are.
+
 ## From a sysl program
 
 slate is a sysl package as well as a program, so a program written in sysl needs neither the archive nor
@@ -469,10 +619,11 @@ builds and runs it.
 - **64 handles may be live in one process.** `slate_new` answers null past that; a freed handle's
   slot is taken again.
 - **`heap_bytes` bounds what a program holds**, the contents of its strings, arrays and byte buffers
-  included. A call that would build something past the limit — `"x".repeat(2000000000)`, a range read
-  into an array, a small stream that unpacks into a large one — is refused before it is built. While
-  one value is being made, its working storage may briefly stand beside it, so leave the process some
-  room above the limit.
+  included, and with them its timers, its generators and waiting calls, its compiled patterns and the
+  working memory of every `argon2` it is waiting for. A call that would build something past the limit
+  — `"x".repeat(2000000000)`, a range read into an array, the keys of a large map, a small stream that
+  unpacks into a large one — is refused before it is built. While one value is being made, its working
+  storage may briefly stand beside it, so leave the process some room above the limit.
 - **Running out of memory ends the program and cannot be caught by it.** The call answers `1` and
   `slate_error` says `this program has run out of memory`, at the line that asked. **Free the handle
   and make a new one**: every later call on that handle answers the same.

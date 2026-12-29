@@ -45,7 +45,16 @@ if [[ $build == yes ]]; then
     # pkg-config modules' flags. A library it did not name is a defect in build-c, not something to add here.
     grep -E '^sysl: link this against:|pkg-config --libs ' "$work/build-c.log" > "$prefix/LINK.txt"
 
-    cp examples/embed/hello.c examples/embed/README.md "$prefix/example/"
+    cp examples/embed/hello.c examples/embed/untrusted.c examples/embed/README.md "$prefix/example/"
+
+    cat > "$prefix/example/expected-untrusted.txt" <<EOF
+script: 14
+finished
+failed
+too many steps
+took too long
+too much memory
+EOF
 
     cat > "$prefix/example/expected.txt" <<EOF
 hello from C
@@ -100,6 +109,22 @@ run_hello() {
 clang "$prefix/example/hello.c" -I"$prefix/include" "$prefix/lib/libslate.a" ${=links} $(pkg-config --libs ${=pkgs}) -o "$work/hello"
 run_hello "$work/hello"
 
+# The host that trusts nothing: every way a script it does not trust can end, each named.
+clang "$prefix/example/untrusted.c" -I"$prefix/include" "$prefix/lib/libslate.a" ${=links} $(pkg-config --libs ${=pkgs}) -lpthread -o "$work/untrusted"
+"$work/untrusted" > "$work/untrusted.txt" 2> "$work/untrusted-err.txt"
+
+if ! diff "$work/untrusted.txt" "$prefix/example/expected-untrusted.txt"; then
+    echo "embed-check: untrusted.c printed something else" >&2
+    cat "$work/untrusted-err.txt" >&2
+    exit 1
+fi
+
+if ! grep -q 'slate:fs. is not allowed here' "$work/untrusted-err.txt"; then
+    echo "embed-check: the import a restricted handle refuses was not said to be refused" >&2
+    cat "$work/untrusted-err.txt" >&2
+    exit 1
+fi
+
 # **The LTO form, which a release does not ship but a host may build**: `build-c --lto thin` writes a
 # bitcode archive, for a host linking with clang and lld that wants optimisation across the boundary.
 # It is built in scratch and never staged -- the tarball carries the native form -- and build-c must
@@ -150,6 +175,9 @@ grep -hE 'slate_set_manual_loop|slate_pump|slate_run_until_idle|slate_loop_fd|sl
 
 # What stops a run, and the numbers a C program reads its end by.
 grep -hE 'slate_set_step_limit|slate_cancel|slate_outcome|SLATE_OUTCOME_' "$prefix/include/slate.h" || true
+
+# What a host running somebody else's script asks for.
+grep -hE 'slate_new_restricted|slate_allow|slate_deny|slate_seed' "$prefix/include/slate.h" || true
 
 echo "embed-check: OK"
 rm -rf "$work"
