@@ -119,8 +119,9 @@ end ActorNote
 struct ActorBox
     lock: &sync libuv.Mutex
 
-    // Posted once by the thread when it has either published its waker or failed to start.
-    ready: &sync libuv.Semaphore
+    // Told, with `lock` held, when the actor has started and when it is over: what its spawner waits on
+    // for either (`wait_for_actor`).
+    turn: &sync libuv.Cond
 
     // The queue, newest first. The drain reverses it, which is what makes delivery arrival order --
     // and therefore per-sender order, a sender's own posts being made one after another under this
@@ -145,13 +146,12 @@ struct ActorBox
     id: usize
     gen: usize
 
-    // What the thread has to build itself out of: the program's source, the name of the actor
-    // declaration to instantiate, and the constructor's arguments already encoded. Each is a
-    // `malloc`ed block the thread frees once it has read it.
-    src_name: *u8
-    src_name_len: usize
-    src_text: *u8
-    src_text_len: usize
+    // What the thread has to build itself out of: the programs it is declared among
+    // (`encode_scripts`), the name of the actor declaration to instantiate, and the constructor's
+    // arguments already encoded. Each is a `malloc`ed block, read once by the thread and given back
+    // once it has gone (`drop_start`).
+    scripts: *u8
+    scripts_len: usize
     cls_name: *u8
     cls_name_len: usize
     args: *u8
@@ -160,7 +160,7 @@ struct ActorBox
     // How big a heap this actor was spawned with.
     ceiling: usize
 
-    // Whether the thread got as far as publishing its waker, and the complaint where it did not.
+    // Whether the actor was made and is serving, and the complaint where it could not be.
     started: bool
     start_fault: *u8
     start_fault_len: usize
@@ -180,6 +180,10 @@ struct ActorBox
     // flag is never raised on storage that has gone.
     halt: *Atomic[u32]
 
+    // Whether the actor has been told to end whatever it is doing. **It stays set**, so a thread told
+    // before its VM is there raises the flag itself as it publishes it.
+    ending: bool
+
     // How many steps the actor may take in its life, zero being no limit: the limit of the run that
     // spawned it, a program not being able to outrun its host's limit by starting a thread.
     steps: long
@@ -189,15 +193,47 @@ struct ActorBox
     fence: Confines
 end ActorBox
 
-// End what an actor is running, from its spawner's thread. The note that asks it to stop is posted
-// beside this and is what wakes it where it is waiting.
+// End what an actor is running, from its spawner's thread, wherever it has got to: working, asleep on
+// its loop, or not there yet.
 cancel_actor(box: &sync ActorBox)
     box.lock.lock()
+    cancel_locked(box)
+    box.lock.unlock()
+
+// The same, with the box's lock held.
+private cancel_locked(box: &sync ActorBox)
+    box.ending = true
 
     if box.halt != null then box.halt.store(1u32)
 
+    box.wake match
+        Some(w) -> w.wake()
+        None -> ()
+end cancel_locked
+
+// How long a spawner waits for an actor between two looks at its own cancel flag, in nanoseconds.
+private const LookEvery: u64 = 5000000
+
+// Wait until an actor has started, or is over where `over` asks for that.
+//
+// **A cancel of the VM that waits is passed on to the actor it waits for**, and the wait goes on: the
+// actor ends at its next step, which is what ends the wait. An actor waiting in here for one of its
+// own does the same, so a cancel goes down through as many as there are.
+wait_for_actor(v: *Vm, box: &sync ActorBox, over: bool)
+    box.lock.lock()
+
+    loop
+        if box.dead || (box.started && !over) then break
+        if !box.ending && v.steps.cancel.load() != 0u32 then cancel_locked(box)
+
+        // Out of time is another look, and so is a wake nobody sent.
+        box.turn.timed_wait(box.lock, LookEvery) match
+            Ok(_) -> ()
+            Err(_) -> ()
+    end loop
+
     box.lock.unlock()
-end cancel_actor
+end wait_for_actor
 
 // -- raw blocks ----------------------------------------------------------------------------------
 

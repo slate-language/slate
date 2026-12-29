@@ -130,6 +130,12 @@ print(double(21))
   it was before the call.
 - **A call that faults keeps what it bound before the fault.**
 - **Two handles share nothing.** A name bound on one is not defined on the other.
+- **An actor may be declared in any call, or in a file one imports, and spawned from any later one.** It
+  sees what every call on the handle has *declared* by the time it is spawned, as though they were one
+  file: a function, a class, a type, an import, and the latest of two under one name. It does not see a
+  top-level `val` or `var`, nor a function the host registered, which is the rule
+  [an entry file](actor.md) has in a program of its own. An actor whose name a later call declares again
+  is still the one it was. Each spawn reads all of those declarations again, on the actor's thread.
 - **`slate_error` is the last call's diagnostic**, NUL-terminated, and `slate_error_len` its length.
   It is empty where the call ran, and the pointer is good until the next call on the handle.
   Diagnostics never go anywhere else.
@@ -334,7 +340,7 @@ while (slate_pump(vm) == 1)
 Here a short sleep stands in for the `poll`.
 
 - **Two handles never share a loop**, so pumping one runs nothing of the other's.
-- **`slate_free` closes whatever a manual-mode handle left pending.**
+- **`slate_free` closes whatever a manual-mode handle left pending**, and ends its actors.
 - **A program that `await`s at its own top level is still settled before `slate_eval` returns**, in
   either mode — the rule that gives an imported file's exports before its importer reads them.
 
@@ -364,13 +370,16 @@ many as that work is worth, before it does it.
 
 `slate_cancel(vm)` ends the run a handle is making. **It may be called from any thread**, and is the one
 function that may be while another thread is inside a call on the same handle. It wakes a program that is
-waiting — in a long `sleep`, on a socket, for a promise nobody will settle.
+waiting — in a long `sleep`, on a socket, for a promise nobody will settle — and it reaches every actor
+the handle has, one that is still being made and one an actor spawned among them.
 
 - **A cancel that arrives while nothing is running stops the next run and is then spent**: that run
   answers as a cancelled one without starting, and the one after it is an ordinary run. So a cancel that
   comes just before the call it was meant for still stops it, and one that comes just after the end
   stops the next. A host that wants neither says which run it means with a lock of its own.
 - **A builtin already at work is not interrupted**: the cancel is seen when it has finished.
+- **`slate_free` ends an actor itself**, so a handle whose actor is in a loop that never ends is freed
+  without a cancel. It waits for the actor's thread, which stops where a cancelled run would.
 - **`slate_free` is not to be raced.** A handle is freed once every thread that might cancel it has
   finished with it.
 

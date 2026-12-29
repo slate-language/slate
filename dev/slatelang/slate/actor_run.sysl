@@ -91,6 +91,19 @@ actor_box_at(id: usize, gen: usize) -> Option[&sync ActorBox]
     found
 end actor_box_at
 
+// Give back what an actor was started with, its thread having been joined or never made: nobody but
+// that thread and its spawner's ever reads any of it.
+drop_start(box: &sync ActorBox)
+    drop_block(box.scripts)
+    drop_block(box.cls_name)
+    drop_block(box.args)
+    drop_block(box.start_fault)
+    box.scripts = null
+    box.cls_name = null
+    box.args = null
+    box.start_fault = null
+end drop_start
+
 // Give a slot back, once nothing will ever look it up again.
 free_actor_slot(id: usize)
     if id >= MaxActors then return
@@ -110,12 +123,15 @@ end free_actor_slot
 //
 // Answers `PostOk`, `PostGone` or `PostFull`. **The sentence is the CALLER's**, a refused `send` and
 // a refused `ask` having different things to say about one refusal.
+//
+// `always` is a note of the runtime's own -- an answer, a death, a stop. **An actor still being made
+// takes those and no message**: what it asked of its own actors is answered in its own time.
 post_note(target: &sync ActorBox, note: &sync ActorNote, always: bool) -> u8
     target.lock.lock()
 
     var refused = PostOk
 
-    if !target.running || (target.stopping && !always)
+    if target.dead || (!always && (!target.running || target.stopping))
         refused = PostGone
     elif !always && target.queued >= target.limit
         refused = PostFull
@@ -176,25 +192,24 @@ actor_thread(box: &sync ActorBox)
                 Err(_) -> ()
 end actor_thread
 
-// Say the thread never got going, and let the spawner past its wait.
+// Say the thread never got as far as a VM, and let the spawner past its wait.
 private failed_to_start(box: &sync ActorBox, why: string)
+    note_start_fault(box, why)
     box.lock.lock()
-    box.started = false
-    box.running = false
     box.dead = true
-    box.halt = null
+    box.turn.broadcast()
+    box.lock.unlock()
+end failed_to_start
+
+private note_start_fault(box: &sync ActorBox, why: string)
+    box.lock.lock()
     box.start_fault = block_of_text(why)
     box.start_fault_len = why.bytes.len
     box.lock.unlock()
-    box.ready.post()
-end failed_to_start
+end note_start_fault
 
 // Everything the actor does, from its first line to its last.
 private actor_body(box: &sync ActorBox, lp: &libuv.Loop)
-    val src_name = text_of_block(box.src_name, box.src_name_len)
-    val src_text = text_of_block(box.src_text, box.src_text_len)
-    val cls_name = text_of_block(box.cls_name, box.cls_name_len)
-
     val v = current()
 
     v.is_actor = true
@@ -207,48 +222,50 @@ private actor_body(box: &sync ActorBox, lp: &libuv.Loop)
     // Before the program is read, reading it being where an import is refused.
     v.fence = box.fence
 
-    box.lock.lock()
-    box.halt = &v.steps.cancel
-    box.lock.unlock()
-
-    // **Every imported module in full, and the entry file's declarations alone.** A top-level `val` of
-    // the ENTRY file is not bound here, so a handler reaching one faults with a sentence saying where
-    // the value belongs -- which is the consequence `docs/reference/modules.md` states for a reader.
-    val complaint = load_declarations(source_of(src_name, src_text))
-
-    if complaint != ""
-        failed_to_start(box, s"an actor's VM could not load the program's declarations:\n${complaint}")
-        return
-
-    val made = build_actor(cls_name, box) match
-        Err(sig) ->
-            failed_to_start(box, signal_message(sig))
-            return
-        Ok(made) -> made
-
-    v.actor_value = made
-
-    // The waker is the one thing another thread may hold, and it is published only once there is
-    // something behind it. **An actor's own mailbox is NOT in the background**: a task waiting on it
-    // is what keeps the actor's loop alive, and with nothing else to do a pass blocks in the kernel
-    // until a wake comes.
+    // **The mailbox is opened before anything is run**, though nobody may write to it yet: its waker is
+    // what a cancel wakes this loop with, and an imported module may be waiting on the loop for as long
+    // as it likes. An actor this one spawns as it is being made answers to it too. It is in the
+    // background until there is an actor to serve, a load waiting for nothing being over.
     val mail = open_mailbox()
 
+    mail.note.background()
     v.inbox = Some(box)
     v.inbox_note = Some(mail)
 
     box.lock.lock()
     box.wake = Some(mail.note.waker())
-    box.started = true
-    box.running = true
-    box.lock.unlock()
-    box.ready.post()
+    box.halt = &v.steps.cancel
 
-    actor_serve(box, lp)
+    // The spawner may have been cancelled before this VM was there to be told.
+    if box.ending then box.halt.store(1u32)
+
+    box.lock.unlock()
+
+    val failed = made_actor(box)
+
+    failed match
+        None ->
+            // **An actor's own mailbox is NOT in the background**: a task waiting on it is what keeps
+            // the actor's loop alive, and with nothing else to do a pass blocks in the kernel until a
+            // wake comes.
+            mail.note.keep()
+
+            box.lock.lock()
+            box.started = true
+            box.running = true
+            box.turn.broadcast()
+            box.lock.unlock()
+
+            actor_serve(box, lp)
+        Some(why) ->
+            v.actor_fault = why
+            note_start_fault(box, why)
 
     // **An actor's own children are stopped and JOINED here**, this VM never being `reset`: a thread
-    // nobody joins is a body leaked, and a grandchild's is nobody else's to wait for.
-    stop_spawned_actors()
+    // nobody joins is a body leaked, and a grandchild's is nobody else's to wait for. An actor that was
+    // never made has nobody to ask its children anything, so they are ended where they are.
+    stop_spawned_actors(failed.is_some())
+    run_down(failed.is_some())
 
     // **The waker is taken back under the lock and the draining task is aborted**, and then the loop
     // is passed until nothing is left: no sender can reach this loop again, and nothing of the
@@ -257,29 +274,69 @@ private actor_body(box: &sync ActorBox, lp: &libuv.Loop)
     v.inbox_note = None
     shut_mailbox(box, mail)
 
-    // **An actor stopped partway has things of its own still open**, where one that ended by itself has
-    // waited for them, and the passes below would wait for a repeating timer for ever.
-    if halted(v)
-        for i in 0..<v.pending.len()
-            surrender(i)
-
-        forget_fetches()
-        forget_watches()
-        forget_children()
-    end if
-
     loop
         if !loop_events().pass(Once) then break
 
     announce_death(box)
 end actor_body
 
-// Run the actor's declaration's constructor with the arguments the spawner encoded.
-private build_actor(cls_name: string, box: &sync ActorBox) -> Step
-    val cls = declared_here(cls_name) match
-        Some(c) -> c
-        None -> return fault(point(0), s"`${cls_name}` is not an actor this program declares")
+// Load the programs this actor is declared among and make it, answering the complaint where either
+// could not be done.
+//
+// **Every imported module in full, and each entry file's declarations alone.** A top-level `val` of an
+// ENTRY file is not bound here, so a handler reaching one faults with a sentence saying where the
+// value belongs -- which is the consequence `docs/reference/modules.md` states for a reader.
+private made_actor(box: &sync ActorBox) -> Option[string]
+    val v = current()
+    val cls_name = text_of_block(box.cls_name, box.cls_name_len)
+    var w = wire_over(box.scripts, box.scripts_len)
 
+    val cls = load_scripts(&w, cls_name) match
+        Ok(c) -> c
+        Err(complaint) ->
+            if halted(v) then return Some(stop_sentence(v))
+
+            return Some(s"an actor's VM could not load the program's declarations:\n${complaint}")
+
+    build_actor(cls, cls_name, box) match
+        Ok(made) ->
+            v.actor_value = made
+            None
+        Err(sig) -> Some(if halted(v) then stop_sentence(v) else signal_message(sig))
+end made_actor
+
+// Turn the loop until nothing of this actor's is left on it.
+//
+// **An actor stopped partway has things of its own still open**, where one that ended by itself waits
+// for them here, and may be cancelled as it does: they are closed instead, or a repeating timer would
+// be waited for for ever.
+private run_down(partway: bool)
+    val v = current()
+
+    v.inbox_note match
+        Some(m) -> m.note.background()
+        None -> ()
+
+    var closed = false
+
+    loop
+        if !closed && (partway || halted(v))
+            closed = true
+
+            for i in 0..<v.pending.len()
+                surrender(i)
+
+            forget_fetches()
+            forget_watches()
+            forget_children()
+        end if
+
+        if !loop_events().pass(Once) then break
+    end loop
+end run_down
+
+// Run the actor's declaration's constructor with the arguments the spawner encoded.
+private build_actor(cls: Value, cls_name: string, box: &sync ActorBox) -> Step
     val mark = root_mark()
 
     hold(cls)
@@ -392,6 +449,7 @@ private announce_death(box: &sync ActorBox)
     box.stopping = true
     box.dead = true
     box.halt = null
+    box.turn.broadcast()
 
     if why != ""
         var encoded: Buf[u8] = buf()
