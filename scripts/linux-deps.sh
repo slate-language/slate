@@ -85,14 +85,9 @@ apt-get install -y --no-install-recommends \
 # calendar reads `/usr/share/zoneinfo`, so on an image without it `zone("America/Toronto")` answers
 # that a field is not there -- seven calendar tests failing over a database nobody mentioned. A real
 # installation has it; a minimal container image does not.
-#
-# `libgc` and `libunwind` are the sysl *compiler's* own -- it is a Scala Native binary and links
-# both -- so they are needed to run `sysl` at all, not to build slate.
 apt-get install -y --no-install-recommends \
   libbrotli-dev \
-  libgc-dev \
   libsqlite3-dev \
-  libunwind-dev \
   libwebp-dev \
   tzdata
 
