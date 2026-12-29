@@ -46,6 +46,25 @@ async counting()
 
     await done
 
+// A period of zero or less repeats, as node has it.
+async spinning(period)
+    val done = pending()
+    var n = 0
+    var id = null
+
+    spin() =
+        n += 1
+
+        print(s"spin ${n}")
+
+        if n == 3
+            clearInterval(id)
+            settle(done, null)
+
+    id = setInterval(spin, period)
+
+    await done
+
 // `pending` is the bridge from a callback into `await`: nothing else makes a promise that something
 // outside slate answers.
 async bridged()
@@ -101,6 +120,8 @@ async everything()
 
     await timers()
     await counting()
+    await spinning(0)
+    await spinning(-5)
     await settled()
     await bridged()
     await refused()

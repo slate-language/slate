@@ -154,7 +154,7 @@ under slate's own names.
 
 `setTimeout(fn, ms)` and `setInterval(fn, ms)` answer an id; `clearTimeout(id)` and `clearInterval(id)`
 stop one. **A timer keeps the program alive**, so an interval nothing clears is a program that never
-exits.
+exits. An interval of zero or less repeats every millisecond.
 
 The callback comes first, which is node's order — and a callback in that position cannot be a
 [block lambda](functions.md), those having to be last.
