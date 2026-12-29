@@ -653,7 +653,9 @@ spoken**: the status, the headers, `timeout`, `stream`, the decoding and the red
 on both. A stream the server resets, a GOAWAY that leaves the request unanswered and a frame that
 breaks the protocol each answer `{ ok: false, error }` with a sentence that says which —
 *"the server reset the request for https://example.com/ (INTERNAL_ERROR)"*. Under `slate js` the
-version is the host's choice. A build without the `http2` feature speaks HTTP/1.1 alone.
+version is the host's choice. A build without the `http2` feature speaks HTTP/1.1 alone, and one
+without the `tls` feature answers an `https` address, or a redirect to one, with `{ ok: false, error }`
+naming the feature.
 
 **A response header that repeats is joined with `", "`**, on both. An object has one value per name
 and HTTP does not: `Link`, `Vary` and `Via` all repeat, and combining them is what RFC 9110 allows

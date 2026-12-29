@@ -179,6 +179,11 @@ async main()
     if !up.ok then print(up.error)
 ```
 
+**TLS is behind the `tls` build feature**, which is on by default and is in every released binary — see
+[Building without a library](https://github.com/slate-language/slate#building-without-a-library). In a
+build without it a `listen` given a `cert` is refused before it opens a port, and `startTls` answers
+`{ ok: false, error }` and leaves the socket as it was; both name the feature.
+
 ## ALPN, which is how HTTP/2 is chosen
 
 **A client offers a list of protocol names and the server picks one**, and for HTTP/2 that is the
