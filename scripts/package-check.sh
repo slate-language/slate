@@ -1,7 +1,8 @@
 #!/bin/zsh
 #
 # slate as a sysl package, proven end to end: `examples/package` copied out of the repository, built
-# against this tree as a path dependency, run, and its output compared.
+# against this tree as a path dependency, run, and its output compared. The sysl programs printed in
+# `docs/library/embedding.md` are then put through the same.
 #
 #     scripts/package-check.sh
 #
@@ -53,6 +54,87 @@ if ! grep -q '^\[refused\]' out.txt || ! grep -q -- '--> broken.sl' out.txt; the
     echo "package-check: the refused program's report did not arrive naming broken.sl (see $work/out.txt)" >&2
     exit 1
 fi
+
+# The programs on the embedding page, each built and run as it is printed there. A page nobody runs
+# goes on showing a name the package no longer has.
+mkdir page
+awk '
+    /^```sysl$/ { n += 1; inside = 1; next }
+    /^```$/     { inside = 0; next }
+    inside      { print > ("page/" n ".sysl") }
+' "$root/docs/library/embedding.md"
+
+cat > page/1.txt <<'EOF'
+hello, slate
+hello, sysl
+error: `nobody` is not defined
+ --> broken.sl:1:7
+  |
+1 | print(nobody)
+  |       ^^^^^^
+EOF
+
+cat > page/2.txt <<'EOF'
+{of: "tea", sum: 4.5}
+4.5
+<function> 15
+EOF
+
+cat > page/3.txt <<'EOF'
+script: 12
+script: there is no `wheel`
+script: argument 1 should be a number, and is text
+EOF
+
+# The last two draw a report over several lines, and the page quotes only how it begins.
+cat > page/4.txt <<'EOF'
+ran
+failed:
+took too many steps
+ran
+EOF
+
+cat > page/5.txt <<'EOF'
+error: this program was cancelled by its host
+EOF
+
+programs=(page/*.sysl(N))
+
+if [ ${#programs} -ne 5 ]; then
+    echo "package-check: the embedding page has ${#programs} sysl programs, and this script knows what 5 print" >&2
+    exit 1
+fi
+
+libuv=$(grep -E '^ *libuv \{ git = ' "$root/sysl.hocon")
+
+for n in 1 2 3 4 5; do
+    mkdir "page/$n"
+    cp "page/$n.sysl" "page/$n/main.sysl"
+
+    # The page says its last program depends on libuv as well.
+    if [ $n -eq 5 ]; then
+        awk -v line="$libuv" '{ print } /^dependencies \{/ { print line }' sysl.hocon > "page/$n/sysl.hocon"
+    else
+        cp sysl.hocon "page/$n/sysl.hocon"
+    fi
+
+    ( cd "page/$n" && sysl build -O0 . -o "$work/page/$n/program" )
+    "page/$n/program" > "page/$n/out.txt"
+
+    case $n in
+        4) grep -oE '^(ran$|failed:|took too many steps$)' "page/$n/out.txt" > "page/$n/seen.txt" || true ;;
+        5) head -1 "page/$n/out.txt" > "page/$n/seen.txt" ;;
+        # A report ends its own last line, so printing one leaves a blank line that the page does not show.
+        *) grep -v '^$' "page/$n/out.txt" > "page/$n/seen.txt" ;;
+    esac
+
+    if ! diff "page/$n/seen.txt" "page/$n.txt"; then
+        echo "package-check: program $n on the embedding page printed something else (see $work/page/$n/out.txt)" >&2
+        exit 1
+    fi
+
+    echo "package-check: program $n on the embedding page ran"
+done
 
 echo "package-check: OK"
 rm -rf "$work"
