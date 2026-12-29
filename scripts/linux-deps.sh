@@ -110,6 +110,12 @@ bash /tmp/nodesource.sh
 apt-get install -y nodejs
 rm -f /tmp/nodesource.sh
 
+# **A machine may have a node of its own in front of this one**, as a hosted runner does: an older one
+# there would be the node the suite runs, whatever was installed here.
+if [ -e /usr/local/bin/node ]; then
+  ln -sf /usr/bin/node /usr/local/bin/node
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
