@@ -647,6 +647,16 @@ error: `nobody` is not defined
 - **A `Failure` says how a run ended and why.** `message` is slate's own diagnostic, and `outcome` is
   `Failed`, `Exited`, `StepLimit`, `Cancelled` or `OutOfMemory`. The interpreter goes on working after
   any of them but `OutOfMemory`.
+- **The parts of `message` are fields too**, for a host that shows a failure its own way. `sentence` is
+  what went wrong, without the drawing: above, `` `nobody` is not defined ``. `file`, `line` and `column`
+  are the place: `broken.sl`, 1 and 7. Lines and columns count from one, and a column counts characters.
+  - A failure with no place has an empty `file`, and 0 for `line` and `column`. A `call` of a name nothing
+    defines is one. `sentence` is never empty.
+  - `file` is the name `eval` was given, or the name of the imported module the failure is in. A name is
+    tidied as a path is: `./a.sl` is `a.sl`.
+  - Where a program is refused for several things, `message` has them all and the parts are the first
+    one's.
+  - An `exit`, a step limit and a cancel have the place the run had reached, where it had begun.
 
 ### What crosses
 
