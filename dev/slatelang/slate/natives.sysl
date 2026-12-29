@@ -33,22 +33,90 @@ install_builtins(env: *EnvObj)
     install_natives(env, true)
     withhold(env)
 
-// A name-to-id index over the registry, built once on the first ask and never invalidated -- a
-// native id is process-wide, so what this remembers is too.
+// A name a scope is given, and the builtin it holds there.
+private struct Installed
+    name: string
+    id: NativeFn
+
+// What the installers put in each of the two scopes, read off them once and never again -- a native id
+// is process-wide, so what this remembers is too.
 private struct GlobalIndex
+    // The id of every builtin that is a name, for the checker to ask by name.
     natives: Map[string, NativeFn]
 
-    // Whether `natives` has been built. Held under the same lock as the table it describes, so that
+    // The builtins of a program's own scope, and of the scope a built-in module compiles in.
+    core: Buf[Installed]
+    every: Buf[Installed]
+
+    // Whether the three have been built. Held under the same lock as the tables it describes, so that
     // a second asker waits for the first to finish rather than seeing a half-built table.
     built: bool
 
 // process-wide: the index, held inside the lock that guards it, a VM per thread meaning two checkers
 // can ask at once.
 //
+// **THE INSTALLERS RUN UNDER THIS LOCK, ONCE IN THE LIFE OF THE PROCESS.** Each writes its `n_` ids,
+// which every thread reads without a lock whenever it dispatches or compares one, so an installer run
+// again for a second VM would write what the first VM's thread is reading. A VM fills its scopes
+// through here before it runs anything, so taking the lock is also what lets its thread see the ids.
+//
 // **A lock of its own rather than the registry's**, because building the table calls `register` for
 // every builtin there is -- which takes the registry's lock, and would deadlock on a second take of
 // this one. Nothing holding the registry's lock asks here, so the two cannot cycle.
-private var global_index: Mutex[GlobalIndex] = Mutex.new(GlobalIndex(map(), false))
+private var global_index: Mutex[GlobalIndex] = Mutex.new(GlobalIndex(map(), buf(), buf(), false))
+
+// Build the index where nobody has yet. **Called with the lock held.**
+private build_index(index: *GlobalIndex)
+    if index.built then return
+
+    index.core = installed(false)
+    index.every = installed(true)
+
+    for i in 0..<index.every.len()
+        index.natives.put(index.every[i].name, index.every[i].id)
+
+    index.built = true
+end build_index
+
+// Every builtin the installers declare, read back off a scope made to be filled and thrown away.
+private installed(everything: bool) -> Buf[Installed]
+    val env = new_env(null)
+
+    run_installers(env, everything)
+
+    var out: Buf[Installed] = buf()
+    var walk = env.names.walk()
+
+    loop
+        walk.next() match
+            None -> break
+            Some(pair) -> pair.1 match
+                Native(f) -> out.push(Installed(pair.0, f))
+                _ -> ()
+
+    out
+end installed
+
+// Fill a scope with the builtins that belong in it, and with the names that hold a plain value.
+//
+// **A name is COPIED out of the table**, a string's count not being atomic: the scope's thread lets go
+// of its own copy with no lock held.
+private install_natives(env: *EnvObj, everything: bool)
+    global_index.with((index) ->
+        build_index(index)
+
+        val names = if everything then &index.every else &index.core
+
+        for i in 0..<names.len()
+            declare(env, names[i].name.copy(), Native(names[i].id), false))
+
+    // These are made for the VM asking: `args` is an array on its heap, and a zone is a slot of its own.
+    install_constants(env)
+
+    if everything
+        install_utc(env)
+        install_args(env)
+end install_natives
 
 // The native the GLOBAL of this name is bound to, or nothing where no global has that name.
 //
@@ -59,28 +127,13 @@ private var global_index: Mutex[GlobalIndex] = Mutex.new(GlobalIndex(map(), fals
 // signature there would refuse a program that runs. `method_signature` in `calls.sysl` compares the
 // two natives rather than trusting the spelling.
 //
-// **Built once and read off the same `install_natives` every other list here is read off**, so a
+// **Built once and read off the same installers every other list here is read off**, so a
 // builtin added to a subsystem's installer is in this table on the next build and there is no second
 // list. **Every one of them, whichever VM asks first**: the table is the process's, so it is not to be
 // short of what a restricted VM is not allowed.
 global_native(name: string) -> Option[NativeFn] =
     global_index.with((index) ->
-        if !index.built
-            val env = new_env(null)
-
-            install_natives(env, true)
-
-            var walk = env.names.walk()
-
-            loop
-                walk.next() match
-                    None -> break
-                    Some(pair) -> pair.1 match
-                        Native(f) -> index.natives.put(pair.0, f)
-                        _ -> ()
-
-            index.built = true
-
+        build_index(index)
         index.natives.get(name))
 
 // Put in the ones no built-in module has taken, which is the scope a PROGRAM'S own files run in.
@@ -138,14 +191,14 @@ end builtin_names
 // Every subsystem's installer, in one place, and `everything` is handed to each one that has names a
 // built-in module has taken.
 //
-// **Registering is idempotent and declaring is not**, which is what lets this run once per program
-// the process runs: `register` answers the id a name already has, so the table is built on the first
-// call and every call after it only fills a scope.
+// **Only `installed` calls this**, once for each scope and under the index's lock. An installer
+// declares builtins and nothing else: a name holding any other value would be made once, for whichever
+// VM came first, so those are declared in `install_natives` for each VM.
 //
 // **A subsystem whose names are all a module's still registers them all.** `builtin_names()` asks for
 // the whole scope, and a native that exists but is declared nowhere would be a name the JavaScript
 // back end could not pass and the runtime would still answer to.
-private install_natives(env: *EnvObj, everything: bool)
+private run_installers(env: *EnvObj, everything: bool)
     // The handful that belong to no module.
     install_basics(env)
     install_text(env)
@@ -238,4 +291,4 @@ private install_natives(env: *EnvObj, everything: bool)
 #if feature_webview
     install_window(env, everything)
 #endif
-end install_natives
+end run_installers
