@@ -275,11 +275,16 @@ embed_show_len(h: *Embedded) -> usize = h.shown.len
 // the builtins -- or `0` where nothing by that name is defined.
 @export("slate_global")
 embed_global(h: *Embedded, name: *u8, name_len: usize) -> ValueHandle =
-    on_vm(h, () -> global_handle(h.session.top, owned(name, name_len)))
+    global_handle(h, owned(name, name_len))
 
-private global_handle(top: *EnvObj, name: string) -> ValueHandle = lookup(top, name) match
+// Not `private`: `global` in `host/` is the other caller.
+global_handle(h: *Embedded, name: string) -> ValueHandle = on_vm(h, () -> global_value(h, name) match
     Some(found) -> host_keep(found)
-    None -> 0
+    None -> 0)
+
+// The value itself, asked on the handle's own VM. Not `private`: `call` in `host/` looks a function up
+// inside the run the call is.
+global_value(h: *Embedded, name: string) -> Option[Value] = lookup(h.session.top, name)
 
 // Call `f` with the `argc` values whose handles are at `argv`, run it to its answer -- through every
 // `await`, and then the loop drained as it is after a program -- and write a handle to the answer at
@@ -296,38 +301,77 @@ private global_handle(top: *EnvObj, name: string) -> ValueHandle = lookup(top, n
 embed_call(h: *Embedded, f: ValueHandle, argv: *ValueHandle, argc: usize, out: *ValueHandle) -> i32
     if out != null then *out = 0
 
-    val t = on_vm(h, () -> bounded(h, 1, () -> said_or_done(called(h, f, argv, argc, out))))
+    val code = host_call(h, () -> c_asked(f, argv, argc), answer -> c_answer(answer, out))
 
     // A run stopped after its answer was handed over answers nothing.
-    if t.code != 0 && out != null && *out != 0
+    if code != 0 && out != null && *out != 0
         embed_release(h, *out)
         *out = 0
 
-    h.error = cstring(t.said)
-    t.code
+    code
 end embed_call
 
-private said_or_done(said: string) -> Turned = Turned(if said == "" then 0 else 1, said)
+// What a host asks to have called, and with what.
+struct HostAsk
+    callee: Value
+    args: Buf[Value]
 
-// The call on the VM already entered, answering what went wrong or nothing.
-private called(h: *Embedded, f: ValueHandle, argv: *ValueHandle, argc: usize, out: *ValueHandle) -> string
-    val callee = host_value(f)
+// The call a host makes, whichever host it is, leaving what went wrong in `slate_error`'s text and
+// answering `slate_call`'s code. `ask` reads what the host handed over and `take` hands it the answer,
+// each on the handle's own VM and inside the run the call is, and each may refuse in a sentence.
+//
+// **`ask` leaves every value it answers rooted**, on the shadow stack or in `host_held`, and `take` is
+// given a value that is: nothing here holds the arguments, and the answer goes with the call.
+//
+// Not `private`: `call` in `host/` is the other caller.
+host_call(h: *Embedded, ask: () -> Result[HostAsk, string], take: (@keeps Value) -> string) -> i32
+    val t = on_vm(h, () -> bounded(h, 1, () -> asked_and_called(h, ask, take)))
 
-    if !host_live(f) then return "`slate_call` was handed a function handle that names no value -- 0, or one already released"
-    if !can_call(callee) then return s"`slate_call` was handed ${callee.type_name()}, which is not something that can be called"
+    h.error = cstring(t.said)
+    t.code
+end host_call
 
-    // **The arguments stand in `host_held` for the whole call**, the host holding their handles, so
-    // this buffer is only a view of values that are already roots; `apply` holds whatever it makes
-    // from them for the call's own length.
+private asked_and_called(h: *Embedded, ask: () -> Result[HostAsk, string], take: (@keeps Value) -> string) -> Turned
+    val mark = root_mark()
+
+    val said = ask() match
+        Err(why) -> why
+        Ok(a) -> called(h, a.callee, a.args, take)
+
+    release(mark)
+    Turned(if said == "" then 0 else 1, said)
+end asked_and_called
+
+// **The arguments stand in `host_held` for the whole call**, C holding their handles, so the buffer
+// is only a view of values that are already roots; `apply` holds whatever it makes from them for the
+// call's own length.
+private c_asked(f: ValueHandle, argv: *ValueHandle, argc: usize) -> Result[HostAsk, string]
+    if !host_live(f) then return Err("`slate_call` was handed a function handle that names no value -- 0, or one already released")
+
     var args: Buf[Value] = buf()
 
+    // Said before the arguments are read, so that a mistake about both is told of the function.
+    if !can_call(host_value(f)) then return Ok(HostAsk(host_value(f), args))
+
     for i in 0..<argc
-        if !host_live(argv[i]) then return s"`slate_call` was handed an argument handle that names no value, at position ${i}"
+        if !host_live(argv[i]) then return Err(s"`slate_call` was handed an argument handle that names no value, at position ${i}")
 
         args.push(host_value(argv[i]))
     end for
 
-    if h.depth > 0 then return called_within(callee, args, out)
+    Ok(HostAsk(host_value(f), args))
+end c_asked
+
+private c_answer(answer: Value, out: *ValueHandle) -> string
+    if out != null then *out = host_keep(answer)
+    ""
+
+// The call on the VM already entered, answering what went wrong or nothing.
+private called(h: *Embedded, callee: Value, args: Buf[Value], take: (@keeps Value) -> string) -> string
+    if !can_call(callee)
+        return s"`${spoken(h, "slate_call", "call")}` was handed ${callee.type_name()}, which is not something that can be called"
+
+    if h.depth > 0 then return called_within(callee, args, take)
 
     val v = current()
 
@@ -362,7 +406,7 @@ private called(h: *Embedded, f: ValueHandle, argv: *ValueHandle, argc: usize, ou
             val after = if manual
                 settle_call(Null) match
                     Err(sig) -> ended_by(sig)
-                    Ok(_) -> answered_by_now(answer, out)
+                    Ok(_) -> answered_by_now(answer, take)
             else
                 settle_call(answer) match
                     Err(sig) -> ended_by(sig)
@@ -370,7 +414,7 @@ private called(h: *Embedded, f: ValueHandle, argv: *ValueHandle, argc: usize, ou
                         Err(sig) -> ended_by(sig)
                         Ok(_) -> unhandled_rejection() match
                             Some(sig) -> ended_by(sig)
-                            None -> answered(answer, out)
+                            None -> answered(answer, take)
 
             after
         Err(sig) -> ended_by(sig)
@@ -385,11 +429,13 @@ end called
 // A call made while a host function is running: on the machine standing there, with its sink, its
 // rejections and its loop left to the run that is already under way. `run_chunk` cuts a fault back
 // to the depth it entered at, so a call that faults leaves the outer run where it was.
-private called_within(callee: Value, args: Buf[Value], out: *ValueHandle) -> string
+private called_within(callee: Value, args: Buf[Value], take: (@keeps Value) -> string) -> string
     val mark = root_mark()
 
     val said = apply(callee, args, point(0)) match
-        Ok(answer) -> answered(answer, out)
+        Ok(answer) ->
+            hold(answer)
+            answered(answer, take)
         Err(sig) -> ended_by(sig)
 
     release(mark)
@@ -404,9 +450,9 @@ private can_call(v: Value) -> bool = v match
     Object(_) -> hook_of(v, "new").is_some()
     _ -> false
 
-// Write the handle of what a call came to, or say why there is none: an `async` function's answer is
-// what its promise settled with.
-private answered(answer: Value, out: *ValueHandle) -> string
+// Hand over what a call came to, or say why there is nothing: an `async` function's answer is what its
+// promise settled with.
+private answered(answer: Value, take: (@keeps Value) -> string) -> string
     val value = answer match
         Promise(pr) ->
             if !pr.settled then return "the call never finished -- something it awaited was never going to settle"
@@ -415,16 +461,12 @@ private answered(answer: Value, out: *ValueHandle) -> string
             pr.value
         other -> other
 
-    if out != null then *out = host_keep(value)
-    ""
+    take(value)
 end answered
 
 // What a call under a manual loop came to at its first suspension: `answered`'s reading where the
 // promise has already settled, and **the promise itself where it has not** -- a handle `slate_kind`
 // calls 8, which the host keeps and pumps towards (`slate_pump`) and reads through a later call.
-private answered_by_now(answer: Value, out: *ValueHandle) -> string = answer match
-    Promise(pr) ->
-        if !pr.settled && out != null then *out = host_keep(answer)
-
-        if pr.settled then answered(answer, out) else ""
-    _ -> answered(answer, out)
+private answered_by_now(answer: Value, take: (@keeps Value) -> string) -> string = answer match
+    Promise(pr) -> if pr.settled then answered(answer, take) else take(answer)
+    _ -> answered(answer, take)

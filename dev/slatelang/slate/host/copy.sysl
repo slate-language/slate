@@ -1,0 +1,234 @@
+module dev.slatelang.slate.host
+
+import dev.slatelang.slate.{ArrayObj, ObjectObj, Signal, Value, array_push, big_value, bytes_value, current}
+import dev.slatelang.slate.{entry_at, entry_count, hidden_key, hold, host_keep, host_value, new_array, new_object}
+import dev.slatelang.slate.{obj_put_name, release, room_for, room_for_values, root_mark, stack_spent, str_value}
+import sh.sysl.parsing.{Span, point}
+import sysl.buf.{Buf, buf}
+import sysl.raw.ptr_cast
+import sysl.text.Text
+
+// Values crossing between slate and its host, whole, in either direction. A copy is made once and
+// shares nothing: what a script does to its value afterwards the host does not see, nor the other way.
+//
+// **A script chooses what it hands over**, so a copy is bounded three ways, and past any of them it is
+// refused in words that follow "cannot be copied out of slate: ".
+//
+// - How deep it nests, by `MostNested`: a `HostValue` is written, compared and released by functions
+//   that call themselves once a level, on a stack that may be 512 KiB. It is also what ends the walk of
+//   a value that holds itself.
+// - How large it comes to, by the size of the heap it is in. A value standing in many places is copied
+//   into all of them, so thirty lines of `a = [a, a]` come to a thousand million; a value no part of
+//   which stands twice is always smaller than the heap that holds it.
+// - The stack this thread has left, where the walk begins deep inside calls.
+
+/** How many lists and records deep a value may be to cross between slate and its host. */
+const MostNested: usize = 200
+
+// One copy being made.
+private struct Copying
+    owner: &Slate
+
+    // How many more bytes it may come to.
+    left: usize
+
+    // The lists and records it is inside.
+    path: Buf[*u8]
+
+// Copy `v` out, answering how many bytes it came to beside it. **It makes nothing on slate's heap**, so
+// no collection runs and `v` needs no root.
+private[host] copied_out(s: &Slate, v: Value) -> Result[(HostValue, usize), string]
+    val most = current().heap_ceiling
+    var c = Copying(s, most, buf())
+    val made = copy_out(&c, v)?
+
+    Ok((made, most - c.left))
+end copied_out
+
+private copy_out(c: *Copying, v: Value) -> Result[HostValue, string]
+    spend(c, sizeof(Value))?
+
+    v match
+        Value.Null -> Ok(HostValue.Null)
+
+        // What a function answers where it read a field that is not there.
+        Undefined -> Ok(HostValue.Null)
+        Value.Bool(b) -> Ok(HostValue.Bool(b))
+        Value.Int(n) -> Ok(HostValue.Int(n))
+        Value.Real(x) -> Ok(HostValue.Real(x))
+        Value.Big(p) -> Ok(HostValue.Big(p.n))
+        Str(p) ->
+            spend(c, p.s.len)?
+            Ok(Text(p.s.copy()))
+        Value.Bytes(p) ->
+            spend(c, p.data.len())?
+
+            var data: Buf[u8] = buf()
+
+            data.extend(p.data.view())
+            Ok(HostValue.Bytes(data))
+        Array(a) -> list_out(c, a)
+        Object(o) -> if is_record(o) then record_out(c, o) else Ok(kept(c.owner, v))
+        _ -> Ok(kept(c.owner, v))
+end copy_out
+
+private list_out(c: *Copying, a: *ArrayObj) -> Result[HostValue, string]
+    enter(c, ptr_cast(a))?
+
+    var items: Buf[HostValue] = buf()
+
+    for i in 0..<a.items.len() do items.push(copy_out(c, a.items[i])?)
+
+    leave(c)
+    Ok(List(items))
+end list_out
+
+private record_out(c: *Copying, o: *ObjectObj) -> Result[HostValue, string]
+    enter(c, ptr_cast(o))?
+
+    var fields: Buf[Field] = buf()
+
+    for i in 0..<entry_count(o)
+        val e = entry_at(o, i)
+
+        if !e.dead
+            e.key match
+                Str(p) ->
+                    spend(c, sizeof(Value) + p.s.len)?
+                    fields.push(Field(p.s.copy(), copy_out(c, e.value)?))
+                _ -> ()
+
+    leave(c)
+    Ok(Record(fields))
+end record_out
+
+// Whether an object is only its fields: every one named by text, and none of them the machinery of a
+// class, a data type or a `proto` it takes behaviour from.
+private is_record(o: *ObjectObj) -> bool
+    for i in 0..<entry_count(o)
+        val e = entry_at(o, i)
+
+        if !e.dead
+            e.key match
+                Str(_) -> if hidden_key(e.key) then return false
+                _ -> return false
+
+    true
+end is_record
+
+private spend(c: *Copying, n: usize) -> Result[unit, string]
+    if n > c.left then return Err("it would come to more than the whole heap it is in, one value standing in very many places")
+
+    c.left -= n
+    Ok(())
+end spend
+
+private enter(c: *Copying, at: *u8) -> Result[unit, string]
+    if stack_spent() then return Err("it is nested deeper than what is left of this thread's stack")
+
+    if c.path.len() >= MostNested
+        for i in 0..<c.path.len()
+            if c.path[i] == at then return Err("it holds itself")
+
+        return Err(s"it is nested more than ${MostNested} deep")
+
+    c.path.push(at)
+    Ok(())
+end enter
+
+private leave(c: *Copying) = c.path.truncate(c.path.len() - 1)
+
+// A hold on a value that stays.
+private[host] kept(s: &Slate, v: Value) -> HostValue
+    val held: &Hold = Hold(s, host_keep(v))
+
+    Other(Ref(held))
+end kept
+
+// -- the other way ---------------------------------------------------------------------------------
+
+// Why a value could not go in: what is wrong with it, or the signal that ends the run -- the heap has
+// no room for it, or the steps it takes are spent.
+private[host] enum NotTaken
+    Wrong(why: string)
+    Ended(sig: Signal)
+
+impl From[Signal] for NotTaken
+    from(sig: Signal) -> NotTaken = Ended(sig)
+
+// Build `v` on slate's heap. **The answer is not rooted**: the caller holds it before anything else is
+// made. What is standing while a list is built is held by it.
+private[host] copied_in(s: &Slate, v: HostValue, at: Span, depth: usize = 0) -> Result[Value, NotTaken]
+    v match
+        HostValue.Null -> Ok(Value.Null)
+        HostValue.Bool(b) -> Ok(Value.Bool(b))
+        HostValue.Int(n) -> Ok(Value.Int(n))
+        HostValue.Real(x) -> Ok(Value.Real(x))
+        HostValue.Big(n) -> Ok(big_value(n))
+        Text(t) ->
+            room_for(t.len, at)?
+            Ok(str_value(t.copy()))
+        HostValue.Bytes(b) ->
+            room_for(b.len(), at)?
+
+            var data: Buf[u8] = buf()
+
+            data.extend(b.view())
+            Ok(bytes_value(data))
+        List(items) ->
+            shallow(depth)?
+            list_in(s, items, at, depth)
+        Record(fields) ->
+            shallow(depth)?
+            record_in(s, fields, at, depth)
+        Other(r) -> r.held.owner.get() match
+            Some(theirs) ->
+                if theirs.h == s.h then Ok(host_value(r.held.id)) else Err(Wrong("it holds a value of another interpreter"))
+            None -> Err(Wrong("it holds a value of an interpreter that has gone"))
+end copied_in
+
+private shallow(depth: usize) -> Result[unit, NotTaken]
+    if stack_spent() then return Err(Wrong("it is nested deeper than what is left of this thread's stack"))
+    if depth >= MostNested then return Err(Wrong(s"it is nested more than ${MostNested} deep"))
+
+    Ok(())
+end shallow
+
+private list_in(s: &Slate, items: Buf[HostValue], at: Span, depth: usize) -> Result[Value, NotTaken]
+    room_for_values(items.len(), at)?
+
+    val made = new_array(buf())
+    val mark = root_mark()
+
+    hold(Array(made))
+
+    // A failure leaves the hold for the caller's own mark, which every caller has.
+    for i in 0..<items.len()
+        val v = copied_in(s, items[i], at, depth + 1)?
+
+        hold(v)
+        array_push(made, v)
+        release(mark + 1)
+
+    release(mark)
+    Ok(Array(made))
+end list_in
+
+private record_in(s: &Slate, fields: Buf[Field], at: Span, depth: usize) -> Result[Value, NotTaken]
+    room_for_values(fields.len() * 2, at)?
+
+    val made = new_object()
+    val mark = root_mark()
+
+    hold(Object(made))
+
+    for i in 0..<fields.len()
+        val v = copied_in(s, fields[i].value, at, depth + 1)?
+
+        hold(v)
+        obj_put_name(made, fields[i].name.copy(), v)
+        release(mark + 1)
+
+    release(mark)
+    Ok(Object(made))
+end record_in

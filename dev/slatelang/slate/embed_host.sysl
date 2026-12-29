@@ -28,13 +28,16 @@ type HostCall = *extern(*Embedded, *ValueHandle, usize, *u8) -> ValueHandle
 // and without the newline.
 type OutputCall = *extern(*const u8, usize, *u8) -> unit
 
-// One registered function: what to call, what to hand it, and the name a complaint uses.
+// One registered function: what a call of it does, and the name a complaint uses.
+//
+// **A closure, so that C's pointers and a sysl program's own function (`host/`) are two of one
+// thing**: what a call means around it is `call_host`, and what crosses to the host and back is the
+// closure's.
 //
 // **The handle is kept beside the function** because the call arrives from inside the machine, which
-// knows its `Vm` and not the `Embedded` around it -- and the handle is the first thing C is handed.
+// knows its `Vm` and not the `Embedded` around it.
 struct HostFunction
-    go: HostCall
-    user: *u8
+    go: &Fn(@keeps Buf[Value], Span) -> Step
     name: string
     embedded: *Embedded
 
@@ -48,47 +51,71 @@ private val no_text: CString = cstring("")
 // program already took keeps calling the function it was.
 @export("slate_register")
 embed_register(h: *Embedded, name: *u8, name_len: usize, f: HostCall, user: *u8) -> i32
-    val said = on_vm(h, () -> registered(h, owned(name, name_len), f, user))
+    val called = owned(name, name_len)
+
+    if f == null
+        h.error = cstring(s"`slate_register` was handed a null function for `${called}`")
+        return 1
+
+    registered(h, called, (args, at) -> c_function(h, called, f, user, args, at))
+end embed_register
+
+// Bind `name` to `go`, answering as `slate_register` does.
+//
+// Not `private`: `define` in `host/` is the other caller.
+registered(h: *Embedded, name: string, go: &Fn(@keeps Buf[Value], Span) -> Step) -> i32
+    val said = on_vm(h, () -> bound(h, name, go))
 
     h.error = cstring(said)
     if said == "" then 0 else 1
+end registered
 
 // The registration on the VM already entered, answering what was wrong or nothing.
-private registered(h: *Embedded, name: string, f: HostCall, user: *u8) -> string
-    if f == null then return s"`slate_register` was handed a null function for `${name}`"
-    if !plain_name(name) then return s"`slate_register` needs a name a program can write bare, and `${name}` is not one"
+private bound(h: *Embedded, name: string, go: &Fn(@keeps Buf[Value], Span) -> Step) -> string
+    if !plain_name(name)
+        return s"`${spoken(h, "slate_register", "define")}` needs a name a program can write bare, and `${name}` is not one"
 
     val v = current()
 
-    v.host_fns.push(HostFunction(f, user, name, h))
+    v.host_fns.push(HostFunction(go, name, h))
     declare(h.session.top, name, HostFn(v.host_fns.len() - 1), false)
     ""
-end registered
+end bound
 
 // Send every line a program prints on this handle to `f`, with `user` beside it, instead of to
 // stdout; `f` null puts stdout back. **Every entry point goes through it** -- `slate_eval`, and a
 // function `slate_call` runs -- while a diagnostic still goes to `slate_error` and never here.
 @export("slate_on_output")
 embed_on_output(h: *Embedded, f: OutputCall, user: *u8)
+    host_output(h, if f == null then None else Some(line -> c_line(f, user, line)))
+
+// Where every later line goes, nothing being stdout.
+//
+// Not `private`: `on_output` in `host/` is the other caller.
+host_output(h: *Embedded, f: Option[&Fn(@keeps string) -> unit])
     h.output = f
-    h.output_user = user
+
+private c_line(f: OutputCall, user: *u8, line: string)
+    val at = if line.bytes.len == 0 then no_text.ptr else &line.bytes[0]
+
+    f(at, line.bytes.len, user)
 
 // One printed line, to wherever this handle's output goes.
 //
+// **The host's function counts as one of its host functions while it runs** (`depth`): the program
+// that printed is standing on the machine, so a call back into slate from there goes to
+// `called_within` and a whole program is refused.
+//
 // Not `private`: `embed.sysl` and `embed_values.sysl` make it the live sink of every run.
 host_say(h: *Embedded, line: string)
-    val go = h.output
+    h.output match
+        Some(go) ->
+            h.depth += 1
+            go(line)
+            h.depth -= 1
 
-    // **A restricted program has no stdout**: with no function installed its line goes nowhere.
-    if go == null
-        if !h.vm.fence.on then println(line)
-
-        return
-    end if
-
-    val at = if line.bytes.len == 0 then no_text.ptr else &line.bytes[0]
-
-    go(at, line.bytes.len, h.output_user)
+        // **A restricted program has no stdout**: with no function installed its line goes nowhere.
+        None -> if !h.vm.fence.on then println(line)
 end host_say
 
 // The name a host function was registered under, which is what it prints as and what a complaint
@@ -113,19 +140,30 @@ host_fn_name(id: usize) -> string
 call_host(id: usize, args: Buf[Value], at: Span) -> Step
     val host = current().host_fns[id]
     val h = host.embedded
+
+    h.depth += 1
+
+    val came = host.go(args, at)
+
+    h.depth -= 1
+
+    // A run stopped inside the host's function -- by the call it made back, or by its own cancel --
+    // goes no further, whatever the function answered.
+    if must_stop() then return Err(stop_fault(current(), at))
+
+    came
+end call_host
+
+// What a call of a function C registered does: the arguments as handles, C's function, and the value
+// behind the handle it answers.
+private c_function(h: *Embedded, name: string, go: HostCall, user: *u8, args: Buf[Value], at: Span) -> Step
     var handles: Buf[ValueHandle] = buf()
 
     for i in 0..<args.len()
         handles.push(host_keep(args[i]))
 
     val argv: *ValueHandle = if handles.len() == 0 then null else &handles.elems[0]
-    val go = host.go
-
-    h.depth += 1
-
-    val answer = go(h, argv, handles.len(), host.user)
-
-    h.depth -= 1
+    val answer = go(h, argv, handles.len(), user)
 
     // **Read before anything is released**: an answer may be one of the argument handles.
     val live = answer == 0 || host_live(answer)
@@ -136,10 +174,7 @@ call_host(id: usize, args: Buf[Value], at: Span) -> Step
 
     host_release(answer)
 
-    // A run stopped inside the C function -- by the call it made back, or by its own cancel -- goes no
-    // further, whatever C answered.
-    if must_stop() then return Err(stop_fault(current(), at))
-    if !live then return fault(at, s"the host function `${host.name}` answered a handle that names no value -- one already released, or never made")
+    if !live then return fault(at, s"the host function `${name}` answered a handle that names no value -- one already released, or never made")
 
     Ok(value)
-end call_host
+end c_function
