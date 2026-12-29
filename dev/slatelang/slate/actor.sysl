@@ -26,7 +26,9 @@ import sysl.buf.{Buf, buf}
 // An actor this VM spawned.
 //
 // **The thread is held here and nowhere else**, `libuv.thread` keeping a reference to its own body
-// only while it runs: `join` is what drops it, and a thread never joined is a body leaked.
+// only while it runs: `join` is what drops it, and a thread never joined is a body leaked. One whose
+// thread is over is joined and taken off the list while the program goes on (`give_back_actors`), and
+// the rest as it ends (`stop_spawned_actors`).
 //
 // Not `private`: `vm_state.sysl` names it in `Vm`.
 struct Spawned
@@ -57,7 +59,6 @@ struct ActorWait
 
     // `WaitAsk` or `WaitDone`.
     kind: u8
-    live: bool
 end ActorWait
 
 // A promise a handler answered with, and where its answer goes when it settles.
@@ -177,6 +178,11 @@ stop_spawned_actors(at_once: bool)
 
         free_actor_slot(s.id)
         drop_start(s.box)
+        drop_end(s.box)
+
+    v.inbox match
+        Some(mine) -> forget_fallen(mine)
+        None -> ()
 
     v.spawned.clear()
     v.actor_waits.clear()
@@ -205,7 +211,8 @@ ensure_inbox(at: Span) -> Result[unit, Signal]
 
     var box: &sync ActorBox = ActorBox(lock, turn, None, None, 0, DefaultMailbox, 0, 0,
         null, 0, null, 0, null, 0, 0,
-        true, null, 0, true, false, false, null, 0, null, false, 0, v.fence, 0, 0, None, 0, false)
+        true, null, 0, true, false, false, null, 0, null, false, 0, v.fence, 0, 0, None, 0, false,
+        false, false, 0, None)
 
     take_actor_slot(box) match
         None -> return Err(failure(at, s"this program has ${MaxActors} actors at once, which is as many as one process holds"))
@@ -268,18 +275,19 @@ end actor_waited_less
 // -- what this VM is owed ------------------------------------------------------------------------
 
 private record_wait(ticket: usize, target: usize, target_gen: usize, kind: u8)
-    current().actor_waits.push(ActorWait(ticket, gen_at(ticket), target, target_gen, kind, true))
+    current().actor_waits.push(ActorWait(ticket, gen_at(ticket), target, target_gen, kind))
 
+// **Taken out and not marked**, so the table is as long as what is outstanding however much has been
+// asked. A ticket is given out again once it is answered, so it names one wait at a time.
+//
 // Not `private`: `actor_run.sysl` drops one as it answers it.
 forget_wait(ticket: usize)
     val v = current()
 
     for i in 0..<v.actor_waits.len()
-        var w = v.actor_waits[i]
-
-        if w.live && w.ticket == ticket
-            w.live = false
-            v.actor_waits[i] = w
+        if v.actor_waits[i].ticket == ticket
+            v.actor_waits.remove(i)
+            return
 end forget_wait
 
 // An actor this VM was waiting on has stopped.
@@ -553,9 +561,21 @@ private start_actor(name: string, src: usize, payload: Buf[u8], how: SpawnHow, a
         block_of(payload), payload.len(),
         how.heap,
         false, null, 0, false, false, false, null, 0, null, false, v.steps.limit, v.fence,
-        inbox_id(), inbox_gen(), None, 0, false)
+        inbox_id(), inbox_gen(), None, 0, false,
+        false, false, 0, None)
 
-    take_actor_slot(box) match
+    // A program that spawns without ever waiting reads no mailbox, so what its actors left is given back
+    // here as well.
+    give_back_actors(v, false)
+
+    var place = take_actor_slot(box)
+
+    // Full, perhaps of actors that are dead and still winding their threads up.
+    if place.is_none()
+        give_back_actors(v, true)
+        place = take_actor_slot(box)
+
+    place match
         None ->
             drop_start(box)
             return fault(at, s"this program has ${MaxActors} actors at once, which is as many as one process holds")
@@ -672,9 +692,9 @@ do_actor_done(args: Args, at: Span) -> Step
 
     val last = current().actor_waits[current().actor_waits.len() - 1]
 
-    actor_box_at(h.id, h.gen) match
-        // **An actor nobody can find has stopped**, and a `done` about one settles at once rather
-        // than waiting for a broadcast that has already been made.
+    living_or_fallen(h.id, h.gen) match
+        // **An actor nobody can find has stopped, and of no fault**, and a `done` about one settles at
+        // once rather than waiting for a broadcast that has already been made.
         None -> finish_wait(last, "")
         Some(b) ->
             b.lock.lock()

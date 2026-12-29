@@ -6,11 +6,11 @@ import sh.sysl.libuv
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 
-// An actor's thread, its loop, and the table every actor in the process is reached through.
+// An actor's thread, its loop, and the drain it shares with the program.
 //
 // **One OS thread per actor, and on it a whole runtime**: its own machine, its own heap, its own
 // event loop and its own collector. `actor.sysl` is the surface a program writes, `actor_copy.sysl`
-// is what crosses, and this is what runs.
+// is what crosses, `actor_table.sysl` is where another actor finds this one, and this is what runs.
 //
 // **The thread instantiates every module the program imports, and runs the ENTRY file's declarations
 // alone.** `load_declarations` gives a fresh VM an imported module's whole top level -- its
@@ -26,92 +26,8 @@ import sysl.buf.{Buf, buf}
 // that waits for a mailbox nobody shuts. The order this file keeps is: the drain stops taking
 // messages, the serve loop ends, the waker is taken back under the box's lock and the mailbox's task
 // aborted, the loop is passed until nothing is left, and only then does the thread leave its VM,
-// close the kairos driver (`dispose_vm`) and close the libuv loop.
-
-// -- the table every actor is reached through ---------------------------------------------------------
-
-// **A thread per actor means tens to thousands, not millions**, which is the design's own limit and
-// is what makes a fixed table the right shape here: a `&sync` struct may hold no `Buf`, and a handle
-// carried to a third actor has to be able to find the mailbox it names from any thread at all.
-const MaxActors: usize = 1024
-
-// Every actor in the process, and the lock that orders a claim against a lookup.
-//
-// **A slot is reused and a generation is what makes that safe** -- the `Socket` arrangement exactly:
-// a bare slot number would name a *position*, so a handle held across an actor's death would come to
-// mean whatever took the position next.
-//
-// Safe to share: `boxes` and `next_gen` are read and written only under `lock`.
-@unchecked(Share)
-struct ActorTable
-    lock: &sync libuv.Mutex
-    boxes: [MaxActors]Option[&sync ActorBox]
-    next_gen: usize
-end ActorTable
-
-// process-wide: THE ACTORS OF THIS PROCESS, which is a different thing from the actors a VM spawned.
-// A handle names an actor wherever it is carried -- into a third actor's heap, back to the program --
-// so what resolves one cannot be per-VM. Every field of it is read and written under its own lock.
-private var the_actors: &sync ActorTable = ActorTable(
-    libuv.mutex().expect("a lock for the actor table"), [None; MaxActors], 0)
-
-// Take a slot for a new mailbox, and answer the id and generation it was given.
-//
-// **`None` where the table is full**, which the caller turns into a fault naming the limit rather
-// than a silence.
-take_actor_slot(b: &sync ActorBox) -> Option[usize]
-    the_actors.lock.lock()
-
-    var found: Option[usize] = None
-
-    for i in 0..<MaxActors
-        if the_actors.boxes[i].is_none()
-            the_actors.next_gen += 1
-            b.id = i
-            b.gen = the_actors.next_gen
-            the_actors.boxes[i] = Some(b)
-            found = Some(i)
-            break
-
-    the_actors.lock.unlock()
-    found
-end take_actor_slot
-
-// The mailbox an id and a generation name, and nothing where they name a dead one.
-actor_box_at(id: usize, gen: usize) -> Option[&sync ActorBox]
-    if id >= MaxActors then return None
-
-    the_actors.lock.lock()
-
-    val found = the_actors.boxes[id] match
-        Some(b) -> if b.gen == gen then Some(b) else None
-        None -> None
-
-    the_actors.lock.unlock()
-    found
-end actor_box_at
-
-// Give back what an actor was started with, its thread having been joined or never made: nobody but
-// that thread and its spawner's ever reads any of it.
-drop_start(box: &sync ActorBox)
-    drop_block(box.scripts)
-    drop_block(box.cls_name)
-    drop_block(box.args)
-    drop_block(box.start_fault)
-    box.scripts = null
-    box.cls_name = null
-    box.args = null
-    box.start_fault = null
-end drop_start
-
-// Give a slot back, once nothing will ever look it up again.
-free_actor_slot(id: usize)
-    if id >= MaxActors then return
-
-    the_actors.lock.lock()
-    the_actors.boxes[id] = None
-    the_actors.lock.unlock()
-end free_actor_slot
+// close the kairos driver (`dispose_vm`) and close the libuv loop. Then it says it is over (`say_over`),
+// which is what its spawner joins it on.
 
 // -- posting ----------------------------------------------------------------------------------------
 
@@ -190,6 +106,8 @@ actor_thread(box: &sync ActorBox)
             lp.close() match
                 Ok(_) -> ()
                 Err(_) -> ()
+
+    say_over(box)
 end actor_thread
 
 // Say the thread never got as far as a VM, and let the spawner past its wait.
@@ -469,30 +387,10 @@ private announce_death(box: &sync ActorBox)
     put_usize(&out, gen)
     put_fault(&out, why, fault_file, fault_at)
 
-    the_actors.lock.lock()
+    val everybody = actor_boxes_but(id)
 
-    var targets: Buf[usize] = buf()
-
-    for i in 0..<MaxActors
-        the_actors.boxes[i] match
-            Some(b) -> if b.id != id then targets.push(i)
-            None -> ()
-
-    the_actors.lock.unlock()
-
-    for i in 0..<targets.len()
-        the_actors.lock.lock()
-
-        val who = the_actors.boxes[targets[i]]
-
-        the_actors.lock.unlock()
-
-        who match
-            Some(b) ->
-                val note = note_of(NoteDied, block_of(out), out.len())
-
-                post_note(b, note, true)
-            None -> ()
+    for i in 0..<everybody.len()
+        post_note(everybody[i], note_of(NoteDied, block_of(out), out.len()), true)
 
     empty_mailbox(current(), box)
 end announce_death
@@ -558,6 +456,7 @@ drain_inbox(box: &sync ActorBox)
 
     var here = box.head
     val lines = box.lines
+    val spent = box.spent
 
     box.head = None
     box.lines = None
@@ -584,6 +483,9 @@ drain_inbox(box: &sync ActorBox)
 
         i -= 1
         take_note(box, ordered[i])
+
+    // After the notes, so that what an actor sent and the news of its death have been taken by now.
+    if spent then give_back_actors(current(), false)
 end drain_inbox
 
 private take_note(box: &sync ActorBox, note: &sync ActorNote)
@@ -631,11 +533,11 @@ private take_death(note: &sync ActorNote)
 
         val wt = v.actor_waits[i]
 
-        i += 1
-
-        if !wt.live || wt.target != id || wt.target_gen != gen then continue
-
-        finish_wait(wt, why, fault_file, fault_at)
+        // Finishing one takes it out, which leaves the next at `i`.
+        if wt.target == id && wt.target_gen == gen
+            finish_wait(wt, why, fault_file, fault_at)
+        else
+            i += 1
 end take_death
 
 // An answer, or the fault a handler raised instead of one.

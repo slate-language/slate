@@ -1,0 +1,279 @@
+module dev.slatelang.slate
+
+import sh.sysl.libuv
+import sysl.buf.{Buf, buf}
+
+// The table every actor in the process is reached through, and how a dead one is given back.
+//
+// `actor_run.sysl` is the thread this finds the mailbox of, and `actor.sysl` the surface a program
+// writes. **A slot is claimed as an actor is spawned and freed once its thread has been joined**, by
+// whoever spawned it and nobody else: while the program goes on (`give_back_actors`), or as the spawner
+// itself ends (`stop_spawned_actors`).
+
+// -- the table ----------------------------------------------------------------------------------------
+
+// **A thread per actor means tens to thousands, not millions**, which is the design's own limit and
+// is what makes a fixed table the right shape here: a `&sync` struct may hold no `Buf`, and a handle
+// carried to a third actor has to be able to find the mailbox it names from any thread at all.
+const MaxActors: usize = 1024
+
+// Every actor in the process, and the lock that orders a claim against a lookup.
+//
+// **A slot is reused and a generation is what makes that safe** -- the `Socket` arrangement exactly:
+// a bare slot number would name a *position*, so a handle held across an actor's death would come to
+// mean whatever took the position next.
+//
+// **An actor that died of a fault keeps its box once its slot has gone**, for as long as its spawner is
+// there: a `done` asked about it later still settles with that fault. `fallen` is where they are found,
+// each in the list its generation picks, so that finding one stays quick however many there are.
+//
+// Safe to share: every field but `lock` is read and written only under it, and so is the
+// `next_fallen` of every box on a list.
+@unchecked(Share)
+struct ActorTable
+    lock: &sync libuv.Mutex
+    boxes: [MaxActors]Option[&sync ActorBox]
+    next_gen: usize
+    fallen: [MaxActors]Option[&sync ActorBox]
+end ActorTable
+
+// process-wide: THE ACTORS OF THIS PROCESS, which is a different thing from the actors a VM spawned.
+// A handle names an actor wherever it is carried -- into a third actor's heap, back to the program --
+// so what resolves one cannot be per-VM. Every field of it is read and written under its own lock.
+private var the_actors: &sync ActorTable = ActorTable(
+    libuv.mutex().expect("a lock for the actor table"), [None; MaxActors], 0, [None; MaxActors])
+
+// Take a slot for a new mailbox, and answer the id and generation it was given.
+//
+// **`None` where the table is full**, which the caller turns into a fault naming the limit rather
+// than a silence.
+take_actor_slot(b: &sync ActorBox) -> Option[usize]
+    the_actors.lock.lock()
+
+    var found: Option[usize] = None
+
+    for i in 0..<MaxActors
+        if the_actors.boxes[i].is_none()
+            the_actors.next_gen += 1
+            b.id = i
+            b.gen = the_actors.next_gen
+            the_actors.boxes[i] = Some(b)
+            found = Some(i)
+            break
+
+    the_actors.lock.unlock()
+    found
+end take_actor_slot
+
+// The mailbox an id and a generation name, and nothing where they name a dead one.
+actor_box_at(id: usize, gen: usize) -> Option[&sync ActorBox]
+    if id >= MaxActors then return None
+
+    the_actors.lock.lock()
+
+    val found = the_actors.boxes[id] match
+        Some(b) -> if b.gen == gen then Some(b) else None
+        None -> None
+
+    the_actors.lock.unlock()
+    found
+end actor_box_at
+
+// The mailbox an id and a generation name, or what is left of the actor where it died of a fault and
+// has been given back.
+living_or_fallen(id: usize, gen: usize) -> Option[&sync ActorBox]
+    if id >= MaxActors then return None
+
+    the_actors.lock.lock()
+
+    var here = the_actors.boxes[id]
+    var found: Option[&sync ActorBox] = None
+
+    here match
+        Some(b) -> if b.gen == gen then found = here
+        None -> ()
+
+    if found.is_none() then here = the_actors.fallen[gen % MaxActors]
+
+    while found.is_none()
+        here match
+            Some(b) -> if b.gen == gen then found = here else here = b.next_fallen
+            None -> break
+
+    the_actors.lock.unlock()
+    found
+end living_or_fallen
+
+// Every mailbox in the table but the one in slot `id`, as they are now.
+actor_boxes_but(id: usize) -> Buf[&sync ActorBox]
+    var out: Buf[&sync ActorBox] = buf()
+
+    the_actors.lock.lock()
+
+    for i in 0..<MaxActors
+        the_actors.boxes[i] match
+            Some(b) -> if i != id then out.push(b)
+            None -> ()
+
+    the_actors.lock.unlock()
+    out
+end actor_boxes_but
+
+// Give a slot back, once nothing will ever look it up again.
+free_actor_slot(id: usize)
+    if id >= MaxActors then return
+
+    the_actors.lock.lock()
+    the_actors.boxes[id] = None
+    the_actors.lock.unlock()
+end free_actor_slot
+
+// Give back what an actor was started with, its thread having been joined or never made: nobody but
+// that thread and its spawner's ever reads any of it.
+drop_start(box: &sync ActorBox)
+    drop_block(box.scripts)
+    drop_block(box.cls_name)
+    drop_block(box.args)
+    drop_block(box.start_fault)
+    box.scripts = null
+    box.cls_name = null
+    box.args = null
+    box.start_fault = null
+end drop_start
+
+// Give back the fault an actor died with, its thread having been joined. **Under the box's lock**: a
+// `done` in another actor may have found the box just before it went.
+drop_end(box: &sync ActorBox)
+    box.lock.lock()
+
+    val death = box.death
+
+    box.death = null
+    box.death_len = 0
+    box.lock.unlock()
+    drop_block(death)
+end drop_end
+
+// -- giving a dead actor back -----------------------------------------------------------------------
+
+// Say that an actor's thread has nothing left to do but return, and wake its spawner to join it.
+//
+// **The last thing the thread does**, its VM and its loop having gone, so nothing here may ask for
+// either.
+say_over(box: &sync ActorBox)
+    box.lock.lock()
+    box.over = true
+    box.lock.unlock()
+
+    actor_box_at(box.boss, box.boss_gen) match
+        Some(b) ->
+            b.lock.lock()
+            b.spent = true
+
+            // Under the lock, for `post_note`'s reason.
+            b.wake match
+                Some(w) -> w.wake()
+                None -> ()
+
+            b.lock.unlock()
+        None -> ()
+end say_over
+
+// Give back every actor `v` spawned whose thread is over: join it, free its slot, and let go of what it
+// was started with.
+//
+// **The join does not wait for an actor**, a thread that is over having nothing left to do but return.
+// `dying` takes the dead as well, for a caller with no slot left: such a thread runs no more of its
+// program and waits for nobody, but has its heap to free and its loop to close first.
+//
+// A death may be given back before `v` has read the note about it. The note is still read, and it is what
+// settles whatever waited for the actor.
+give_back_actors(v: *Vm, dying: bool)
+    val mine = v.inbox match
+        Some(b) -> b
+        None -> return
+
+    mine.lock.lock()
+
+    val spent = mine.spent
+
+    mine.spent = false
+    mine.lock.unlock()
+
+    if !spent && !dying then return
+
+    var i: usize = 0
+
+    while i < v.spawned.len()
+        val s = v.spawned[i]
+
+        s.box.lock.lock()
+
+        val gone = s.box.over || (dying && s.box.dead)
+
+        s.box.lock.unlock()
+
+        if !gone
+            i += 1
+            continue
+
+        v.spawned.remove(i)
+
+        s.thread.join() match
+            Ok(_) -> ()
+            Err(_) -> ()
+
+        retire(s.box, mine)
+    end while
+end give_back_actors
+
+// Let go of an actor whose thread has been joined, keeping its box where it died of a fault.
+private retire(box: &sync ActorBox, mine: &sync ActorBox)
+    drop_start(box)
+
+    if box.death == null
+        free_actor_slot(box.id)
+        return
+
+    val list = box.gen % MaxActors
+
+    mine.fallen += 1
+
+    // In one step, or a `done` between the two would find neither and take the end for a clean one.
+    the_actors.lock.lock()
+    the_actors.boxes[box.id] = None
+    box.next_fallen = the_actors.fallen[list]
+    the_actors.fallen[list] = Some(box)
+    the_actors.lock.unlock()
+end retire
+
+// Forget the faults of the actors `mine` spawned, `mine` being on its way out itself.
+forget_fallen(mine: &sync ActorBox)
+    if mine.fallen == 0 then return
+
+    var gone: Buf[&sync ActorBox] = buf()
+
+    the_actors.lock.lock()
+
+    for i in 0..<MaxActors
+        var here = the_actors.fallen[i].take()
+
+        loop
+            here.take() match
+                Some(b) ->
+                    here = b.next_fallen.take()
+
+                    if b.boss == mine.id && b.boss_gen == mine.gen
+                        gone.push(b)
+                    else
+                        b.next_fallen = the_actors.fallen[i]
+                        the_actors.fallen[i] = Some(b)
+                None -> break
+    end for
+
+    the_actors.lock.unlock()
+    mine.fallen = 0
+
+    for i in 0..<gone.len()
+        drop_end(gone[i])
+end forget_fallen
