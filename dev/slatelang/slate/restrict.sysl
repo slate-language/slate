@@ -1,0 +1,361 @@
+module dev.slatelang.slate
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// What a RESTRICTED VM lets a program reach: anything that only computes, and nothing outside -- no
+// file, no socket, no process, no environment, no screen. `embed_restrict.sysl` is what C calls.
+//
+// **It is an ALLOW-LIST, and `Rules` below is the whole of it.** Every name slate hands a program and
+// every builtin it can dispatch belongs to a row, and a row says whether a restricted program has it
+// from the start. What is in no row is refused, so a builtin added tomorrow is off until somebody
+// writes it down -- and `tests_restrict_lists.sysl` fails until they have.
+//
+// **It is enforced three times over, each on its own:**
+//
+// - **where a module is imported** (`module.sysl`): a program may name only what its host allowed, and
+//   no file, asset, package or bundle at all. One of slate's own modules may import what it needs;
+// - **where a scope is filled** (`withhold`): a name that is not allowed is not in the program's scope,
+//   and not in the one slate's own modules are compiled against either -- so a module has nothing to
+//   leak that its host did not allow;
+// - **where a builtin is dispatched** (`run_native`): every call of every builtin, however the value
+//   was come by, asks `Confines.permits`. This is the one that does not depend on the other two.
+
+// How many rows `Rules` may have, and how many builtins a VM keeps a bit for.
+private const MostRules: usize = 40
+private const BitWords: usize = MaxNatives / 64
+
+// What one VM is allowed. **Plain storage and nothing counted**, so an actor's thread is handed a copy
+// of its spawner's and is held to exactly the same.
+struct Confines
+    // Whether this VM is restricted at all. Everything below is meaningless where it is not. **Set
+    // before a program is given to the VM and never cleared.**
+    on: bool
+
+    // Whether it has run anything, after which what it is allowed is fixed.
+    ran: bool
+
+    // Whether `reach` and `natives` have been worked out from `program`.
+    settled: bool
+
+    // The rows a program may import, and those together with what the modules in them stand on.
+    program: [MostRules]bool
+    reach: [MostRules]bool
+
+    // A bit for each builtin that may be dispatched, by its id.
+    natives: [BitWords]u64
+
+    permits(*self, f: NativeFn) -> bool
+        val slot = usize(f) - 1
+
+        (self.natives[slot / 64] & (1u64 << (slot % 64))) != 0u64
+end Confines
+
+new_fence() -> Confines = Confines(false, false, false, [false; MostRules], [false; MostRules], [0u64; BitWords])
+
+// What the builtins hold outside the heap that no value on it accounts for.
+struct Beside
+    // The text of every pattern compiled, with what its program is taken to come to (`regex.sysl`).
+    patterns: usize
+
+    // How many derivations the thread pool has been handed and has not answered (`argon2.sysl`).
+    deriving: usize
+
+new_beside() -> Beside = Beside(0, 0)
+
+// -- the lists -------------------------------------------------------------------------------------
+
+// One row: a built-in module, the names a program starts with, or a global that is off.
+struct Rule
+    // The module's name with no `slate:`, `""` for the names every program starts with, and a bare
+    // global's own name for one that is off.
+    name: string
+
+    // Whether a restricted program has it from the start.
+    open: bool
+
+    // The rows the module's own source stands on.
+    needs: []const string
+
+    // Every name declared for it and every builtin registered for it. A name ending in `.` is every
+    // method of that kind: `Set.` is `Set.add` and the rest.
+    names: []const string
+
+// Every row there is.
+//
+// **A row is decided by what its builtins DO.** `host` is on because it answers one word fixed at
+// build time; `slate:image` is off because `readImage` opens a file, although its other functions only
+// compute; `slate:llhttp` and `slate:nghttp2` touch nothing themselves and are off because nothing
+// that may not open a socket has a use for them, and they are C parsing what a stranger wrote.
+val Rules: []const Rule = [
+    Rule("", true, [], [
+        // What every value answers to, and the shapes a program builds.
+        "print", "string", "push", "keys", "has", "without", "freeze", "isFrozen", "host",
+        "length", "toString", "eq", "ne", "equals", "$genReturn", "next",
+        "parseJSON", "toJSON", "bytes", "toArray", "Set", "Map", "WeakMap", "WeakRef",
+        "Set.", "Map.", "WeakMap.", "WeakRef.", "Shape.",
+        "assert", "assertEq", "assertFaults", "skip",
+        // Arrays.
+        "array", "pop", "insert", "removeAt", "clear", "map", "filter", "reduce", "find", "findIndex",
+        "every", "some", "sort", "sorted", "reverse", "reversed", "toReversed", "concat", "flat", "slice",
+        "shift", "unshift", "flatMap", "forEach", "findLast", "findLastIndex", "sum", "values", "entries",
+        "groupBy", "zip", "unique", "chunk", "count", "partition", "minBy", "maxBy",
+        // Text.
+        "chars", "split", "join", "contains", "includes", "indexOf", "lastIndexOf", "startsWith", "endsWith",
+        "replace", "replaceAll", "repeat", "padStart", "padEnd", "toBytes", "fromBytes",
+        "trim", "trimStart", "trimEnd", "upper", "lower", "toUpperCase", "toLowerCase", "normalize", "casefold",
+        // Numbers.
+        "number", "integer", "real", "boolean", "abs", "floor", "ceil", "round", "trunc", "sqrt", "pow",
+        "min", "max", "random", "toFixed", "formatNumber", "toExponential", "toPrecision",
+        "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+        "log", "log2", "log10", "exp", "cbrt", "hypot", "isNaN", "isFinite", "PI", "E",
+        // Waiting, which takes a timer on the VM's own loop and nothing of the host's.
+        "setTimeout", "setInterval", "clearTimeout", "clearInterval", "sleep",
+        "resolve", "reject", "pending", "settle", "fail", "all", "allSettled", "race", "any"]),
+
+    // -- on from the start --------------------------------------------------------------------------
+
+    Rule("time", true, [], [
+        "now", "monotonic", "instant", "date", "time", "dateTime", "zone", "localZone", "utc",
+        "epochSeconds", "epochMillis", "epochMicros",
+        "micros", "millis", "seconds", "minutes", "hours", "days", "weeks", "months", "years",
+        "year", "month", "day", "hour", "minute", "second",
+        "weekday", "monthName", "dayOfYear", "daysInMonth", "isLeapYear",
+        "at", "offset", "isDST", "abbrev", "startOf", "onOrAfter", "format",
+        "parseDate", "parseTime", "parseDateTime", "parseTimestamp"]),
+    Rule("regex", true, [], ["regex", "Regex."]),
+    Rule("url", true, [], []),
+    Rule("crypto", true, [], [
+        "md5", "sha1", "sha256", "sha384", "sha512", "hmac", "pbkdf2", "randomBytes", "timingSafeEqual",
+        "argon2", "argon2Verify", "argon2NeedsRehash"]),
+    Rule("jwt", true, ["time", "url"], ["jwsSign", "jwsVerify"]),
+    Rule("gzip", true, [], ["gzip", "gunzip", "deflate", "inflate"]),
+    Rule("brotli", true, [], ["compress", "decompress"]),
+    Rule("zstd", true, [], ["zstd", "unzstd"]),
+
+    // -- off until the host allows them -------------------------------------------------------------
+
+    Rule("fetch", false, [], ["fetch", "fetchBodyNext", "fetchBodyReturn", "fetchBodyClose", "fetchBodyDispose"]),
+    Rule("fs", false, [], [
+        "readFile", "readBytes", "writeFile", "appendFile", "writeBytes", "appendBytes",
+        "readDir", "stat", "exists", "remove", "mkdir", "rmdir", "rename",
+        "readFileSync", "readBytesSync", "writeFileSync", "appendFileSync",
+        "writeBytesSync", "appendBytesSync", "readDirSync", "statSync",
+        "existsSync", "removeSync", "mkdirSync", "rmdirSync", "renameSync",
+        "watch", "unwatch", "watchCounts"]),
+    Rule("net", false, [], [
+        "listen", "connect", "onData", "onBytes", "onError", "send", "close", "shutdown", "localPort",
+        "remoteAddress", "startTls", "alpnProtocol"]),
+    Rule("http", false, ["net", "llhttp", "nghttp2", "url", "brotli", "zstd"], []),
+    Rule("ws", false, ["net", "crypto"], [
+        "hostHas", "wsOpen", "wsSend", "wsSendBytes", "wsOnMessage", "wsOnClose", "wsClose"]),
+    Rule("process", false, [], [
+        "run", "env", "environment", "args", "exit", "onSignal", "offSignal", "stderr", "spawn", "channel",
+        "cpus", "pid", "execPath", "scriptPath", "Child.", "Channel.",
+        "childOutputNext", "childOutputReturn", "childOutputClose", "childOutputDispose", "childOutputText"]),
+    Rule("sqlite", false, [], [
+        "sqliteOpen", "sqliteClose", "sqliteExec", "sqlitePrepare", "sqliteFinalize", "sqliteQuery",
+        "sqliteRun", "sqliteCompiled"]),
+    Rule("lmdb", false, [], [
+        "lmdbOpen", "lmdbClose", "lmdbInfo", "lmdbRead", "lmdbWrite", "lmdbCommit", "lmdbAbort",
+        "lmdbDb", "lmdbGet", "lmdbHas", "lmdbPut", "lmdbDelete", "lmdbClear", "lmdbStat",
+        "lmdbCursor", "lmdbFirst", "lmdbNext", "lmdbSeek", "lmdbCursorClose"]),
+    Rule("redis", false, ["net"], ["redisReader", "redisFeed", "redisTake", "redisCommand", "redisClose"]),
+    Rule("actor", false, [], [
+        "actorSpawn", "actorSend", "actorAsk", "actorDone", "actorStop", "actorDetach", "actorMe",
+        "actorTransfer"]),
+    Rule("cluster", false, ["process", "net", "http", "time"], []),
+    Rule("window", false, [], [
+        "window", "windowBind", "windowEval", "windowTitle", "windowSize", "windowNavigate", "windowHtml",
+        "windowClose", "windowClosed", "windowDone"]),
+    Rule("image", false, [], [
+        "readImage", "imageShape", "resizeImage", "encodePNG", "encodeJPEG", "encodeWebP"]),
+    Rule("style", false, [], ["sheets"]),
+    Rule("llhttp", false, [], [
+        "httpParser", "httpStream", "httpFeed", "httpTake", "httpTakePart", "httpFinish", "httpClose",
+        "httpUpgraded", "httpHeading", "httpReading"]),
+    Rule("nghttp2", false, [], [
+        "h2Client", "h2Server", "h2Receive", "h2Send", "h2Next", "h2Request", "h2Respond",
+        "h2RequestStream", "h2RespondStream", "h2Push", "h2Finish", "h2Settings", "h2Goaway", "h2Reset",
+        "h2WindowUpdate", "h2Consume", "h2Ping", "h2Wants", "h2Close",
+        "hpackDeflater", "hpackInflater", "hpackDeflate", "hpackInflate", "hpackClose"])]
+
+// The global that is a row of its own, and so is allowed by its bare name.
+const FetchRow: string = "fetch"
+
+// The row called `name`, or nothing.
+//
+// Not `private`: `embed_restrict.sysl` and the census ask.
+rule_named(name: string) -> Option[usize]
+    for i in 0..<Rules.len
+        if Rules[i].name == name then return Some(i)
+
+    None
+end rule_named
+
+// The row a declared name or a registered builtin belongs to, or nothing for one nobody has listed.
+//
+// Not `private`: the census asks it of every name there is.
+owning_rule(name: string) -> Option[usize]
+    var kind = 0usize
+
+    for i in 0..<name.bytes.len
+        if name.bytes[i] == u8('.')
+            kind = i + 1
+            break
+
+    val want = if kind == 0 then name else name[0..<kind]
+
+    for i in 0..<Rules.len
+        for j in 0..<Rules[i].names.len
+            if Rules[i].names[j] == want then return Some(i)
+
+    None
+end owning_rule
+
+// -- turning it on ---------------------------------------------------------------------------------
+
+// Restrict a VM that has been given nothing yet to what is open from the start.
+restrict_vm(v: *Vm)
+    v.fence.on = true
+
+    for i in 0..<Rules.len
+        v.fence.program[i] = Rules[i].open
+end restrict_vm
+
+// Work out what the rows a program may import come to: the rows their modules stand on, and a bit for
+// each builtin in any of them. **Every builtin has to be registered by now**, one that is not getting
+// no bit and being refused.
+private settle_fence(v: *Vm)
+    if v.fence.settled then return
+
+    v.fence.reach = v.fence.program
+
+    var grew = true
+
+    while grew
+        grew = false
+
+        for i in 0..<Rules.len
+            if v.fence.reach[i]
+                for j in 0..<Rules[i].needs.len
+                    rule_named(Rules[i].needs[j]) match
+                        Some(n) ->
+                            if !v.fence.reach[n]
+                                v.fence.reach[n] = true
+                                grew = true
+                        None -> ()
+
+    v.fence.natives = [0u64; BitWords]
+
+    for i in 0..<native_count()
+        owning_rule(native_name(u32(i + 1))) match
+            Some(r) -> if v.fence.reach[r] then v.fence.natives[i / 64] |= 1u64 << (i % 64)
+            None -> ()
+
+    v.fence.settled = true
+end settle_fence
+
+// Take out of a scope the installers have just filled everything this VM is not allowed. Nothing at all
+// where it is not restricted.
+withhold(env: *EnvObj)
+    val v = current()
+
+    if !v.fence.on then return
+
+    settle_fence(v)
+
+    var gone: Buf[string] = buf()
+    var walk = env.names.walk()
+
+    loop
+        walk.next() match
+            None -> break
+            Some(pair) -> if !may_hold(v, pair.0, pair.1) then gone.push(pair.0)
+
+    for i in 0..<gone.len()
+        env.names.remove(gone[i])
+        env.mutable.remove(gone[i])
+end withhold
+
+// **Asked of the name and of the builtin both**, so a new name for a builtin that is allowed is itself
+// off until it is listed.
+private may_hold(v: *Vm, name: string, held: Value) -> bool
+    val listed = owning_rule(name) match
+        Some(r) -> v.fence.reach[r]
+        None -> false
+
+    held match
+        Native(f) -> listed && v.fence.permits(f)
+        _ -> listed
+end may_hold
+
+// -- asking ----------------------------------------------------------------------------------------
+
+// The end of every refusal, which names the one person who can do something about it.
+private const NotAllowed: string = "is not allowed here -- the program running this script has not allowed it"
+
+// Why a program's import of the built-in module `name` is refused, or `""` where it may have it.
+//
+// **Asked of a module slate has**, one it has not being a different mistake with its own sentence.
+import_refused(name: string) -> string
+    val v = current()
+
+    if !v.fence.on then return ""
+
+    val open = rule_named(name) match
+        Some(r) -> v.fence.program[r]
+        None -> false
+
+    if open then "" else s"`${builtin_path(name)}` ${NotAllowed}"
+end import_refused
+
+// The same for a file, an asset or a package, none of which a host can allow.
+file_refused(raw: string) -> string =
+    if !current().fence.on then "" else s"`${raw}` is not allowed here -- a restricted script may import slate's own modules, and never a file or a package"
+
+// Why a bare name means nothing here, where that is because it was withheld; `""` otherwise.
+//
+// Not `private`: every place that says a name is not defined asks this first.
+name_withheld(name: string) -> string
+    val v = current()
+
+    if !v.fence.on || name != FetchRow then return ""
+
+    val open = rule_named(name) match
+        Some(r) -> v.fence.program[r]
+        None -> false
+
+    if open then "" else s"`${name}` ${NotAllowed}"
+end name_withheld
+
+// `said`, unless the name was withheld and that is the thing to say.
+undefined_said(name: string, said: string) -> string
+    val why = name_withheld(name)
+
+    if why == "" then said else why
+
+// What the static check may not take for defined: a builtin whose signature it knows and whose name
+// this program has not been given. **The entry is renamed to what no program can write**, leaving
+// every other entry where it was.
+hide_withheld(e: *TypeEnv)
+    if !current().fence.on then return
+
+    for i in 0..<e.names.len()
+        if name_withheld(e.names[i]) != "" then e.names[i] = "(withheld)"
+end hide_withheld
+
+// A builtin that reached a restricted program all the same: refused rather than run.
+@noinline
+native_withheld(f: NativeFn, at: Span) -> Step = fault(at, s"`${native_name(f)}` ${NotAllowed}")
+
+// -- one call that would hold the host -------------------------------------------------------------
+
+// Whether a restricted program may ask for `n` of something a cancel cannot interrupt, `most` being as
+// much as is over in a few seconds. A step limit bounds the same work, but a host may have set none
+// and be relying on `slate_cancel`, which is seen only between one builtin and the next.
+within_one_call(n: usize, most: usize, what: string, at: Span) -> Result[unit, Signal] =
+    if !current().fence.on || n <= most
+        Ok(())
+    else
+        Err(failure(at, s"${what} is more work than a restricted script may ask of one call"))

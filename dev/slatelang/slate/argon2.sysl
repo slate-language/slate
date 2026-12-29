@@ -5,6 +5,7 @@ import sh.sysl.monocypher
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf, buf_with_capacity}
 import sysl.posix.rand.entropy_from_os
+import sysl.sync.Atomic
 
 // Argon2id, which is `slate:crypto`'s password hash and the one thing in that module meant to be
 // slow.
@@ -245,9 +246,15 @@ struct Derivation
     digest: [64]u8
     digest_len: usize
 
+    // Raised by the loop's thread when nobody is waiting for the answer any more, and read as a pool
+    // thread takes the job up. **One already deriving runs to its end**, there being no way to stop it.
+    unwanted: Atomic[u32]
+
     // Called on a POOL THREAD, and it is the only thing that is. It reads the inputs and writes the
     // digest; nothing else in this file may be touched from here.
     run(*self)
+        if self.unwanted.load() != 0u32 then return
+
         monocypher.argon2(self.digest[0..<self.digest_len], self.area[0..<self.area_len],
             self.password[0..<self.password_len], self.salt[0..<self.salt_len], self.params, [], [])
 end Derivation
@@ -274,7 +281,7 @@ new_job(salt_len: usize, params: monocypher.Params, area_len: usize, digest_len:
     val area = work_area(area_len)
     val at: *u8 = &area.elems[0]
 
-    Argon2Job(Derivation([0; MaxPassword], 0, [0; 32], salt_len, params, at, area_len, [0; 64], digest_len),
+    Argon2Job(Derivation([0; MaxPassword], 0, [0; 32], salt_len, params, at, area_len, [0; 64], digest_len, Atomic(0u32)),
         area, [0; 64])
 
 // The longest password this will derive from.
@@ -316,9 +323,38 @@ end take_job
 
 // Give the table back between runs, as `reset_events` does for the loop's own.
 //
+// **Each is told it is not wanted as it goes**, so a queue of them behind the ones already deriving is
+// over as soon as a thread reaches it.
+//
 // Not `private`: `run.sysl` empties every table this program roots before the next program starts.
 forget_argon2_jobs()
-    current().argon2_jobs.clear()
+    val v = current()
+
+    for i in 0..<v.argon2_jobs.len()
+        v.argon2_jobs[i] match
+            Some(j) -> j.work.unwanted.store(1u32)
+            None -> ()
+
+    v.argon2_jobs.clear()
+end forget_argon2_jobs
+
+// Whether a derivation's working memory fits under the VM's limit, asked before any of it is taken.
+//
+// **Together with every other this program is waiting for**, each holding its own until it has been
+// answered: a thousand of them asked for at once are a thousand work areas, and none of them is on the
+// heap to be counted there.
+private area_room(needed: usize, at: Span) -> Result[unit, Signal]
+    val v = current()
+
+    var held = needed + sizeof(Argon2Job)
+
+    for i in 0..<v.argon2_jobs.len()
+        v.argon2_jobs[i] match
+            Some(j) -> held += j.area.len() + sizeof(Argon2Job)
+            None -> ()
+
+    room_still(held, at)
+end area_room
 
 // Copy a password into the job's own storage, refusing one longer than the ceiling.
 private fill_password(j: *Derivation, password: string) -> bool
@@ -352,8 +388,18 @@ end on_the_pool
 //
 // **It is this program's work though a pool thread does it**, a program that keeps the pool full being
 // stopped by the limit its host set and not by how many cores there are.
-private derivation_work(p: monocypher.Params, at: Span) -> Result[unit, Signal] =
-    work(many(many(usize(p.blocks), usize(p.passes)), 16), at)
+//
+// **What a restricted program may ask for is bounded besides**, a derivation being the one thing no
+// cancel can end once a thread has it, and a handle not being freed while one is running.
+private derivation_work(p: monocypher.Params, at: Span) -> Result[unit, Signal]
+    val filled = many(usize(p.blocks), usize(p.passes))
+
+    within_one_call(filled, MostFilled, s"${p.passes} passes over ${p.blocks} KiB", at)?
+    work(many(filled, 16), at)
+end derivation_work
+
+// Four gibibytes of blocks, a few seconds of one core: forty times OWASP's heaviest recommendation.
+private const MostFilled: usize = 4194304
 
 // The task that runs one derivation on the pool and answers its request.
 //
@@ -366,8 +412,18 @@ private derivation_work(p: monocypher.Params, at: Span) -> Result[unit, Signal] 
 // the box from being freed under the pool thread.
 private async deriving(id: usize, at: Span, what: string, job: &Argon2Job,
                        done: &Fn(usize, &Argon2Job) -> unit)
+    // A program that ended between the call and the loop's next pass has nobody to answer.
+    if !still_kept(id, job) then return
+
     val p: *Derivation = &job.work
+
+    // **Counted for as long as a pool thread may be writing into the job**, which is what `slate_free`
+    // waits on (`embed.sysl`).
+    current().beside.deriving += 1
+
     val r = await current().io.work(() -> p.run())
+
+    current().beside.deriving -= 1
 
     pool_answered(id, at, what, job, r, done)
 end deriving
@@ -431,7 +487,11 @@ do_argon2(args: Args, at: Span) -> Step
 
     derivation_work(want.params, at)?
 
-    var job = new_job(want.salt_len, want.params, monocypher.work_area_size(want.params), want.hash_len)
+    val needed = monocypher.work_area_size(want.params)
+
+    area_room(needed, at)?
+
+    var job = new_job(want.salt_len, want.params, needed, want.hash_len)
 
     for i in 0..<want.salt_len
         job.work.salt[i] = want.salt[i]
@@ -480,6 +540,7 @@ do_argon2_verify(args: Args, at: Span) -> Step
         return fault(at, s"this record asks for ${needed / (1024 * 1024)} MiB of working memory, which is more than any real Argon2 parameter reaches -- it is not a record this program wrote")
 
     derivation_work(record.params, at)?
+    area_room(needed, at)?
 
     var job = new_job(record.salt().len, record.params, needed, record.hash().len)
 

@@ -1,0 +1,376 @@
+module dev.slatelang.slate
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.raw.ptr_cast
+import sysl.text.{Search, StrBuilder, cstring, from_utf8_unchecked, str_builder}
+
+// A handle for a script its host does not trust (`embed_restrict.sysl`): what is on, what is off, what
+// is said of what is off, allowing and denying, and a seed. What an attacker would write is
+// `tests_restricted_hostile.sysl`, and the helpers here are not `private` because it uses them.
+
+// Where a handle's printed lines go. **A box**: the handle keeps the pointer past the call that hands
+// it over.
+struct Heard
+    text: StrBuilder
+
+heard_line(bytes: *const u8, len: usize, user: *u8)
+    val into: *StrBuilder = ptr_cast(user)
+
+    if into.len > 0 then into.push("|")
+
+    into.push(from_utf8_unchecked(bytes[0..<len]))
+end heard_line
+
+// Run a program on a handle: its status, and then what it printed or what was said of it.
+told(h: *Embedded, program: string) -> string
+    val heard: &Heard = Heard(str_builder())
+
+    embed_on_output(h, &heard_line, ptr_cast(&heard.text))
+
+    val code = handed(h, program)
+
+    embed_on_output(h, null, null)
+
+    if code == 0 then s"0|${heard.text.finish()}" else s"${code}|${said_by(h)}"
+end told
+
+// The same on a restricted handle of its own.
+told_restricted(program: string, heap: usize = 0) -> string = watched(() ->
+    val h = embed_new_restricted(heap)
+    val said = told(h, program)
+
+    embed_free(h)
+    said)
+
+allowed(h: *Embedded, name: string) -> i32
+    val c = cstring(name)
+
+    embed_allow(h, c.ptr, c.len)
+
+denied(h: *Embedded, name: string) -> i32
+    val c = cstring(name)
+
+    embed_deny(h, c.ptr, c.len)
+
+// What is said of anything a host has not allowed.
+refusal(name: string) -> string = s"`${name}` is not allowed here -- the program running this script has not allowed it"
+
+// That a program is refused in those words, at `where`, as an ordinary failure -- and that the handle
+// goes on working.
+refused(program: string, said: string, where: string) = watched(() ->
+    val h = embed_new_restricted(0)
+    val got = told(h, program)
+
+    assert(got.contains(said), s"${program}\n${got}")
+    assert(got.contains(where), s"${program}\n${got}")
+    assert_eq(embed_outcome(h), OutcomeFailed)
+    assert_eq(told(h, "print(6 * 7)"), "0|42")
+    embed_free(h))
+
+// -- what is on ------------------------------------------------------------------------------------
+
+@test
+A_RESTRICTED_SCRIPT_HAS_EVERY_GLOBAL_THAT_ONLY_COMPUTES()
+    assert_eq(told_restricted("print([3, 1, 2].sorted(), upper(\"a\"), sqrt(16.0), Set([1, 1]).size(), host)"), "0|[1, 2, 3] A 4.0 1 interpreter")
+    assert_eq(told_restricted("print(toJSON({ a: 1 }), parseJSON(\"[1]\").value, random() < 1)"), "0|{\"a\":1} [1] true")
+
+@test
+A_RESTRICTED_SCRIPT_HAS_TIMERS_AND_MAY_WAIT()
+    assert_eq(told_restricted("setTimeout(() -> print(\"rang\"), 1)\nawait sleep(5)\nprint(\"slept\")"), "0|rang|slept")
+
+@test
+A_RESTRICTED_SCRIPT_HAS_THE_CLOCK_AND_THE_ZONES()
+    assert_eq(told_restricted("import { now, zone, at, instant, millis } from slate:time\nprint(now() > instant(0), offset_of(\"Europe/Paris\") != null)\noffset_of(name) = zone(name)"), "0|true true")
+
+@test
+A_RESTRICTED_SCRIPT_HAS_PATTERNS_URLS_AND_DIGESTS()
+    assert_eq(told_restricted("import { regex } from slate:regex\nprint(regex(\"b+\").test(\"abb\"))"), "0|true")
+    assert_eq(told_restricted("import { sha256, randomBytes } from slate:crypto\nprint(sha256(\"x\").length, randomBytes(4).length)"), "0|32 4")
+    assert(told_restricted("import { parseURL } from slate:url\nprint(parseURL(\"http://a/b\") != null)").starts_with("0|"),
+        told_restricted("import { parseURL } from slate:url\nprint(parseURL(\"http://a/b\") != null)"))
+
+@test
+A_RESTRICTED_SCRIPT_DERIVES_AND_CHECKS_A_PASSWORD_HASH() =
+    assert_eq(told_restricted("import { argon2, argon2Verify } from slate:crypto\nval r = await argon2(\"pw\")\nprint(await argon2Verify(r, \"pw\"), await argon2Verify(r, \"no\"))"), "0|true false")
+
+// `slate:jwt` stands on modules and natives of its own, which it is allowed and the script is not.
+@test
+A_RESTRICTED_SCRIPT_SIGNS_AND_READS_A_TOKEN() =
+    assert_eq(told_restricted("import { sign, verify } from slate:jwt\nval t = sign({ sub: \"a\" }, \"secret\", \"HS256\")\nprint(verify(t, \"secret\", \"HS256\").ok, verify(t, \"other\", \"HS256\").ok)"), "0|true false")
+
+@test
+A_RESTRICTED_SCRIPT_COMPRESSES_WITH_GZIP() =
+    assert_eq(told_restricted("import { gzip, gunzip } from slate:gzip\nval z = await gzip(\"x\".repeat(1000))\nprint(z.length < 100, (await gunzip(z, 1000)).value.length)"), "0|true 1000")
+
+#if feature_brotli
+@test
+A_RESTRICTED_SCRIPT_COMPRESSES_WITH_BROTLI() =
+    assert_eq(told_restricted("import { compress, decompress } from slate:brotli\nval z = compress(\"x\".repeat(1000), 5)\nprint(z.length < 100, decompress(z, 1000).value.length)"), "0|true 1000")
+#endif
+
+#if feature_zstd
+@test
+A_RESTRICTED_SCRIPT_COMPRESSES_WITH_ZSTD() =
+    assert_eq(told_restricted("import { zstd, unzstd } from slate:zstd\nval z = zstd(\"x\".repeat(1000), 3)\nprint(z.length < 100, unzstd(z, 1000).value.length)"), "0|true 1000")
+#endif
+
+// -- what is off -----------------------------------------------------------------------------------
+
+// **Every module slate has and no list written here**, so one added later is held to it as well.
+@test
+EVERY_MODULE_THAT_IS_OFF_IS_REFUSED_WHERE_IT_IS_IMPORTED()
+    val names = builtin_module_names()
+
+    var off = 0
+
+    for i in 0..<names.len()
+        if !Rules[rule_named(names[i]).unwrap()].open
+            val first = builtin_module(names[i]).unwrap()[0]
+
+            off += 1
+            refused(s"val a = 1\nimport { ${first} } from slate:${names[i]}", refusal(s"slate:${names[i]}"), "host.sl:2:")
+            refused(s"import * as all from slate:${names[i]}", refusal(s"slate:${names[i]}"), "host.sl:1:")
+
+    assert(off > 8, s"${off} modules are off")
+
+@test
+THE_GLOBAL_fetch_IS_REFUSED_BY_THE_SAME_SENTENCE_HOWEVER_IT_IS_NAMED()
+    refused("val a = 1\nval r = await fetch(\"http://127.0.0.1:1/\")", refusal("fetch"), "host.sl:2:")
+    refused("val f = fetch", refusal("fetch"), "host.sl:1:")
+    refused("go() = fetch(\"http://127.0.0.1:1/\")\ngo()", refusal("fetch"), "host.sl:1:")
+
+@test
+A_SCRIPT_MAY_CALL_SOMETHING_OF_ITS_OWN_fetch() =
+    assert_eq(told_restricted("fetch(x) = x + 1\nprint(fetch(1))"), "0|2")
+
+@test
+NOTHING_IS_IMPORTED_FROM_THE_DISK()
+    val said = "is not allowed here -- a restricted script may import slate's own modules, and never a file or a package"
+    val wrong = ["\"./tests/mods/base.sl\"", "\"/etc/passwd\"", "\"../../../../etc/passwd\"", "\"parsing\""]
+
+    for i in 0..<wrong.len
+        refused(s"import { a } from ${wrong[i]}", said, "host.sl:1:")
+
+    refused("import page from \"./README.md\"", said, "host.sl:1:")
+    refused("import \"./app.css\"", said, "host.sl:1:")
+end NOTHING_IS_IMPORTED_FROM_THE_DISK
+
+@test
+A_MODULE_SLATE_DOES_NOT_HAVE_IS_STILL_SAID_NOT_TO_EXIST() =
+    refused("import { a } from slate:nothing", "slate has no module called `slate:nothing`", "host.sl:1:")
+
+// -- what a restricted script prints ---------------------------------------------------------------
+
+@test
+A_RESTRICTED_SCRIPT_WITH_NOBODY_LISTENING_PRINTS_NOWHERE() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    // The suite reads this process's stdout, so a line written there would be seen in its report.
+    assert_eq(handed(h, "print(\"THIS LINE IS NOT FOR STDOUT\")"), 0)
+    assert_eq(told(h, "print(\"heard\")"), "0|heard")
+    embed_free(h))
+
+@test
+A_PROGRAM_THAT_PRINTS_TO_ITS_HOST_KEEPS_NOTHING_OF_WHAT_IT_SAID() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(handed(h, "for i in 0..1000\n    print(\"x\".repeat(1000))"), 0)
+    assert_eq(h.vm.output.len(), 0usize)
+    embed_free(h))
+
+// -- allowing and denying --------------------------------------------------------------------------
+
+@test
+A_HOST_ALLOWS_ONE_MODULE_AND_ONLY_THAT_ONE() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(allowed(h, "slate:fs"), 0)
+    assert_eq(embed_error_len(h), 0usize)
+    assert_eq(told(h, "import { existsSync } from slate:fs\nprint(existsSync(\"/etc\"))"), "0|true")
+    assert(told(h, "import { env } from slate:process").contains(refusal("slate:process")))
+    embed_free(h))
+
+@test
+A_HOST_ALLOWS_fetch_BY_ITS_BARE_NAME() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(allowed(h, "fetch"), 0)
+    assert_eq(told(h, "val r = await fetch(\"http://127.0.0.1:1/\")\nprint(r.ok)"), "0|false")
+    embed_free(h))
+
+// `slate:http` is written over sockets and parsers: it has them, and the script does not.
+@test
+AN_ALLOWED_MODULE_STANDS_ON_WHAT_THE_SCRIPT_MAY_NOT_IMPORT() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(allowed(h, "slate:http"), 0)
+    assert_eq(told(h, "import { serve, close } from slate:http\nval s = serve(0, req -> \"x\")\nclose(s)\nprint(\"served\")"), "0|served")
+    assert(told(h, "import { listen } from slate:net").contains(refusal("slate:net")))
+    assert(told(h, "import { httpParser } from slate:llhttp").contains(refusal("slate:llhttp")))
+    embed_free(h))
+
+@test
+A_HOST_DENIES_ONE_THAT_IS_ON_AND_WHAT_STANDS_ON_IT_GOES_ON_WORKING() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(denied(h, "slate:time"), 0)
+    assert_eq(told(h, "import { sign } from slate:jwt\nprint(sign({}, \"k\", \"HS256\").length > 10)"), "0|true")
+    assert(told(h, "import { now } from slate:time").contains(refusal("slate:time")))
+    assert(told(h, "import { sign } from slate:jwt\nimport { now } from slate:time").contains(refusal("slate:time")))
+    embed_free(h))
+
+@test
+THE_LAST_WORD_ABOUT_A_MODULE_IS_THE_ONE_THAT_COUNTS() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(allowed(h, "slate:fs"), 0)
+    assert_eq(denied(h, "slate:fs"), 0)
+    assert_eq(denied(h, "slate:regex"), 0)
+    assert_eq(allowed(h, "slate:regex"), 0)
+    assert(told(h, "import { existsSync } from slate:fs").contains(refusal("slate:fs")))
+    assert_eq(told(h, "import { regex } from slate:regex\nprint(regex(\"a\").test(\"a\"))"), "0|true")
+    embed_free(h))
+
+// Values a host makes begin the session, and that is not a run.
+@test
+A_HOST_MAY_STILL_ALLOW_AFTER_IT_HAS_MADE_A_VALUE() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    embed_release(h, embed_int(h, 1))
+    assert_eq(allowed(h, "slate:fs"), 0)
+    assert_eq(denied(h, "slate:time"), 0)
+    assert_eq(told(h, "import { existsSync } from slate:fs\nprint(existsSync(\"/etc\"))"), "0|true")
+    assert(told(h, "import { now } from slate:time").contains(refusal("slate:time")))
+    embed_free(h))
+
+// That a change is refused, by both calls, in a sentence holding `said`.
+private unchanged(h: *Embedded, name: string, said: string)
+    assert_eq(allowed(h, name), 1)
+    assert(said_by(h).contains(said), said_by(h))
+    assert(said_by(h).contains("`slate_allow`") || said_by(h).contains(name), said_by(h))
+    assert_eq(denied(h, name), 1)
+    assert(said_by(h).contains(said), said_by(h))
+
+@test
+ALLOWING_AND_DENYING_ARE_REFUSED_WITH_A_SENTENCE() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    unchanged(h, "slate:nothing", "slate has no module called `slate:nothing`")
+    unchanged(h, "fs", "takes a built-in module as a program names it")
+    unchanged(h, "", "takes a built-in module as a program names it")
+    unchanged(h, "slate:", "slate has no module called")
+    unchanged(h, "print", "takes a built-in module as a program names it")
+
+    // A refusal changes nothing, and is not a run.
+    assert_eq(allowed(h, "slate:fs"), 0)
+    assert_eq(handed(h, "val a = 1"), 0)
+    unchanged(h, "slate:fs", "has to come before the handle's first run")
+    embed_free(h)
+
+    val open = embed_new(0)
+
+    unchanged(open, "slate:fs", "is for a handle `slate_new_restricted` made")
+    embed_free(open))
+
+#if !feature_lmdb
+@test
+A_MODULE_LEFT_OUT_OF_THIS_BUILD_CANNOT_BE_ALLOWED() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    unchanged(h, "slate:lmdb", "is not in this build")
+    embed_free(h))
+#endif
+
+// A run that failed is a run.
+@test
+A_HANDLE_WHOSE_FIRST_RUN_FAILED_HAS_STILL_RUN() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(handed(h, "import { env } from slate:process"), 1)
+    assert_eq(allowed(h, "slate:process"), 1)
+    assert(said_by(h).contains("first run"), said_by(h))
+    embed_free(h))
+
+@test
+HANDLES_WITH_DIFFERENT_LISTS_IN_ONE_PROCESS_LEAVE_EACH_OTHER_ALONE() = watched(() ->
+    val files = embed_new_restricted(0)
+    val none = embed_new_restricted(0)
+    val open = embed_new(0)
+    val program = "import { existsSync } from slate:fs\nprint(existsSync(\"/etc\"))"
+
+    assert_eq(allowed(files, "slate:fs"), 0)
+    assert_eq(denied(none, "slate:time"), 0)
+
+    // Turn about, so that each runs after the others have.
+    for i in 0..<2
+        assert_eq(told(files, program), "0|true")
+        assert(told(none, program).contains(refusal("slate:fs")))
+        assert_eq(told(open, program), "0|true")
+        assert(told(none, "import { now } from slate:time").contains(refusal("slate:time")))
+        assert(told(files, "import { now } from slate:time\nprint(1)") == "0|1")
+        assert_eq(told(open, "print(fetch != null)"), "0|true")
+
+    embed_free(files)
+    embed_free(none)
+    embed_free(open))
+
+// -- the heap --------------------------------------------------------------------------------------
+
+@test
+A_RESTRICTED_HANDLE_THAT_NAMED_NO_HEAP_HAS_THE_DOCUMENTED_ONE() = watched(() ->
+    val h = embed_new_restricted(0)
+
+    assert_eq(h.vm.heap_limit, RestrictedHeap)
+    assert_eq(handed(h, "try\n    var s = \"x\"\n    while true\n        s = s + s\ncatch e\n    val caught = 1"), 1)
+    assert_eq(embed_outcome(h), OutcomeOutOfMemory)
+    embed_free(h))
+
+// -- a seed ----------------------------------------------------------------------------------------
+
+private const Draws: string = "import { randomBytes } from slate:crypto\nprint(random(), random(), random())"
+
+private drawn(h: *Embedded, seed: u64) -> string
+    embed_seed(h, seed)
+    told(h, Draws)
+
+@test
+A_SEED_GIVES_THE_SAME_NUMBERS_AGAIN_AND_ON_ANY_HANDLE() = watched(() ->
+    val one = embed_new_restricted(0)
+    val two = embed_new_restricted(0)
+    val open = embed_new(0)
+    val first = drawn(one, 7)
+
+    assert(first.starts_with("0|0."), first)
+    assert_eq(drawn(one, 7), first)
+    assert_eq(drawn(two, 7), first)
+    assert_eq(drawn(open, 7), first)
+    assert(drawn(one, 8) != first, "another seed is other numbers")
+    assert(told(one, Draws) != drawn(one, 8), "the numbers go on where there is no new seed")
+
+    embed_free(one)
+    embed_free(two)
+    embed_free(open))
+
+@test
+A_SEED_DOES_NOT_REACH_randomBytes() = watched(() ->
+    val h = embed_new_restricted(0)
+    val program = "import { randomBytes } from slate:crypto\nprint(randomBytes(16))"
+
+    embed_seed(h, 7)
+
+    val first = told(h, program)
+
+    embed_seed(h, 7)
+    assert(told(h, program) != first, first)
+    embed_free(h))
+
+// -- a handle that is not restricted ---------------------------------------------------------------
+
+@test
+A_HANDLE_THAT_IS_NOT_RESTRICTED_IMPORTS_WHATEVER_IT_LIKES() = watched(() ->
+    val h = embed_new(0)
+
+    assert_eq(told(h, "import { pid } from slate:process\nimport { existsSync } from slate:fs\nprint(existsSync(\"/etc\"))"), "0|true")
+    assert(!h.vm.fence.on)
+    embed_free(h))
