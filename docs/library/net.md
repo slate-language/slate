@@ -86,6 +86,11 @@ a client asking for `localhost` reaches the server, and the kernel then reports 
 the mapped form `::ffff:127.0.0.1`. The prefix is taken off here, or an allow-list written against
 `127.0.0.1` would match nothing on a machine with IPv6.
 
+**Every open socket is an open file, and `slate` raises its limit on those as far as the system
+allows when it starts**, so a server is not held to the 256 a macOS shell gives a program. Where the
+limit is reached all the same, the error is `EMFILE`. A slate embedded in another program leaves the
+limit as that program set it.
+
 **`connect` takes a name or an address**, resolving through libuv's resolver on its thread pool. A name that
 does not resolve settles the promise the way a refused connection does, rather than raising.
 

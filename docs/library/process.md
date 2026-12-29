@@ -178,6 +178,9 @@ it left with 0
   the pair a worker wants: a child waiting on input nobody will type is a hang with nothing on screen,
   and a worker's own log lines belong wherever its supervisor's do. `"ignore"` sends a stream nowhere;
   `"pipe"` hands it to the program, below.
+- **A child may have as many files open as `slate` may**, and `slate` raises its own limit as far as
+  the system allows when it starts. A child that wants the shell's usual lower one is started through
+  it: `spawn("/bin/sh", ["-c", "ulimit -Sn 1024; exec worker"])`.
 - **A live child keeps the program alive**, exactly as a socket does. A supervisor that has started a
   worker and reached its last statement is not finished.
 
