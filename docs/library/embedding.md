@@ -507,7 +507,7 @@ static void *watch_run(void *arg) {
     return NULL;
 }
 
-static void heard(uint8_t *line, size_t len, uint8_t *user) {
+static void heard(const uint8_t *line, size_t len, uint8_t *user) {
     (void)user;
     printf("script: %.*s\n", (int)len, (const char *)line);
 }

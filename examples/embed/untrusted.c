@@ -37,7 +37,7 @@ static void *watch_run(void *arg) {
 }
 
 /* Everything the script prints arrives here. A real host would also count it. */
-static void heard(uint8_t *line, size_t len, uint8_t *user) {
+static void heard(const uint8_t *line, size_t len, uint8_t *user) {
     (void)user;
     printf("script: %.*s\n", (int)len, (const char *)line);
 }
