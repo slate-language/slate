@@ -288,7 +288,8 @@ after which a program on `vm` may write `print(host_add(40, 2))`.
 `slate_on_output` sends every line a program on that handle prints to `f`, without the newline,
 with the `user` pointer beside it — from `slate_eval` and from a function `slate_call` runs alike —
 instead of to standard output. The bytes are good for the length of the call. `f` null puts standard
-output back.
+output back. It runs while the program that printed is still running, so what a host function may do it
+may do: `slate_call` works from inside it, and `slate_eval` and `slate_pump` are refused.
 
 ## The event loop
 
@@ -575,34 +576,19 @@ int main(void) {
 
 ## From a sysl program
 
-slate is a sysl package as well as a program, so a program written in sysl needs neither the archive nor
-the header: it depends on slate and calls the module, `dev.slatelang.slate`. A dependency names a
-checkout by its path:
+A program written in sysl needs neither the archive nor the header. It depends on slate as a package
+and holds an interpreter as it holds anything else: `dev.slatelang.slate.host` takes and answers
+ordinary sysl values, and there is nothing to free.
+
+### Depending on slate
+
+A dependency names a checkout by its path:
 
 ```hocon
 dependencies {
   slate { path = "../slate" }
 }
 ```
-
-```sysl
-import dev.slatelang.slate.{Vm, dispose_vm, enter, leave, new_vm, run_bytes}
-import sysl.buf.{buf}
-
-main()
-    val vm: &Vm = new_vm(16 * 1024 * 1024)
-    val was = enter(&*vm)
-
-    run_bytes("host", "hello.sl", "print(6 * 7)".bytes, buf(), line -> println(line), report -> eprintln(report))
-
-    leave(was)
-    dispose_vm(&*vm)
-end main
-```
-
-`new_vm` makes an interpreter with a heap of that many bytes, and what runs between `enter` and `leave`
-runs in it. `run_bytes` answers the status `slate <file>` would have exited with, and hands the
-program's output and slate's complaints to the two functions given last.
 
 - **The machine that builds it needs what building slate needs**: `pkg-config`, libuv, and the library
   behind each feature that is on. `slate { path = "../slate", default_features = false }` leaves the
@@ -611,6 +597,208 @@ program's output and slate's complaints to the two functions given last.
   built and from no dependency.
 - **The names of the C functions above are taken.** A program exporting a `slate_free` of its own is
   refused.
+
+### A first program
+
+```sysl
+import dev.slatelang.slate.host.{HostValue, slate}
+
+main()
+    val s = slate().unwrap()
+
+    s.eval("greet.sl", "greet(name) = \"hello, \" + name\nprint(greet(\"slate\"))").unwrap()
+    println(s.call("greet", [Text("sysl")]).unwrap().as_text().unwrap())
+
+    s.eval("broken.sl", "print(nobody)") match
+        Ok(_) -> println("it ran")
+        Err(why) -> println(s"${why}")
+end main
+```
+
+It prints `hello, slate`, then `hello, sysl`, and then what slate says of the second program:
+
+```text
+error: `nobody` is not defined
+ --> broken.sl:1:7
+  |
+1 | print(nobody)
+  |       ^^^^^^
+```
+
+- `slate(heap_bytes)` makes an interpreter whose scripts may hold that many bytes, 256 MiB where none is
+  given. It answers an `Err` with a sentence where there is no such heap to be had, or 64 are live.
+- **It goes when the last reference to it does.** It stays on the thread that made it.
+- `eval(name, text)` runs a whole program, through its timers and its `await`s. Programs share one
+  session, so what one defines at its top level a later one and `call` can use.
+- `call(name, arguments)` calls a function and answers what it answers. An `async` one's answer is what
+  its promise settles to.
+- **A `Failure` says how a run ended and why.** `message` is slate's own diagnostic, and `outcome` is
+  `Failed`, `Exited`, `StepLimit`, `Cancelled` or `OutOfMemory`. The interpreter goes on working after
+  any of them but `OutOfMemory`.
+
+### What crosses
+
+A `HostValue` owns everything in it, and is as good after the interpreter has gone as before.
+
+| `HostValue` | in slate |
+|---|---|
+| `Null`, `Bool(b)`, `Text(s)` | `null`, a boolean, a string |
+| `Int(n)` | an integer that fits 64 bits |
+| `Big(n)` | a wider integer |
+| `Real(x)` | a real; `1.0` is one, and `1` is an integer |
+| `Bytes(data)` | a byte buffer |
+| `List(items)` | an array |
+| `Record(fields)` | an object, its fields in the order they were written |
+| `Other(ref)` | anything else: a function, a class instance, a set, a date |
+
+```sysl
+import dev.slatelang.slate.host.{HostValue, list, record, slate}
+
+main()
+    val s = slate().unwrap()
+
+    s.eval("shop.sl", "total(order) = { of: order.name, sum: order.prices.sum() }\nadder(n) = x -> x + n").unwrap()
+
+    val order = record([("name", Text("tea")), ("prices", list([Int(3), Real(1.5)]))])
+    val answer = s.call("total", [order]).unwrap()
+
+    println(s"${answer}")
+    println(s"${answer.get("sum").unwrap().as_real().unwrap()}")
+
+    val add = s.call("adder", [Int(10)]).unwrap().as_ref().unwrap()
+
+    println(s"${add.show()} ${add.call([Int(5)]).unwrap()}")
+end main
+```
+
+prints
+
+```text
+{of: "tea", sum: 4.5}
+4.5
+<function> 15
+```
+
+- `list` and `record` build the two that hold others. `as_int`, `as_real`, `as_text` and their like
+  answer an `Option`, and `get(name)` a record's field; `kind()` names what a value is.
+- **A `Ref` holds a value where it is.** `call` calls it, `show` prints it as slate does, and `value`
+  copies it out. slate keeps the value until the last `Ref` to it goes. A `Ref` does not keep the
+  interpreter: once that has gone, `call` and `value` answer a `Failure`.
+- `global(name)` answers a `Ref` to whatever the session has under a name.
+- **A copy is refused, in a sentence, where it could not be made**: a value that holds itself, one
+  nested more than 200 deep, and one that would come to more than the whole heap once copied. The
+  last can happen because an array may hold one string a thousand times.
+
+### Functions a script may call
+
+```sysl
+import dev.slatelang.slate.host.{HostValue, slate}
+
+main()
+    val s = slate().unwrap()
+    val rate = 1.2
+
+    s.on_output(line -> println(s"script: ${line}"))
+    s.define("price", args -> Ok(Real(args.real(0)? * rate))).unwrap()
+    s.define("load", args -> Err(s"there is no `${args.text(0)?}`")).unwrap()
+
+    s.eval("prices.sl", "print(price(10))\nprint(load(\"wheel\") catch e -> e.message)\nprint(price(\"ten\") catch e -> e.message)").unwrap()
+end main
+```
+
+prints
+
+```text
+script: 12
+script: there is no `wheel`
+script: argument 1 should be a number, and is text
+```
+
+- `define(name, function)` lets every later program call the function. **An `Err` is a fault at the
+  line of the call**, which the script may catch.
+- **A script may give a function any number of values of any kind.** `args.int(0)`, `args.text(1)` and
+  their like answer an `Err` that says what was wrong, so `?` is all a function needs; `args.at(i)` is
+  the value whatever it is, and `args.len` how many there are.
+- `on_output(function)` is handed each line a program prints, without its newline. Until it is called
+  the lines go to standard output, or nowhere from a restricted interpreter.
+- **Both are kept until the interpreter goes, with all they capture**, so neither may capture the
+  interpreter: it would never go. Capture a `weak Slate`, and `get()` it inside.
+- **Inside either, `call` works and `eval`, `pump` and `run_until_idle` are refused** with a `Failure`.
+  Another interpreter may be made and used there. Dropping the last reference to the one that is
+  running is safe: it goes when its run is over.
+- **A panic is not caught.** It ends the process, as it does anywhere in sysl.
+
+### Scripts you do not trust, and stopping one
+
+```sysl
+import dev.slatelang.slate.host.{Failure, restricted}
+
+main()
+    val s = restricted(16 * 1024 * 1024).unwrap()
+
+    s.allow("slate:fs").unwrap()
+    s.deny("slate:crypto").unwrap()
+    s.seed(7)
+    s.set_step_limit(100000)
+
+    println(ended(s.eval("files.sl", "import { exists } from slate:fs")))
+    println(ended(s.eval("keys.sl", "import { sha256 } from slate:crypto")))
+    println(ended(s.eval("forever.sl", "while true\n    1")))
+    println(ended(s.eval("after.sl", "1 + 1")))
+end main
+
+ended(r: Result[unit, Failure]) -> string = r match
+    Ok(_) -> "ran"
+    Err(why) -> why.outcome match
+        StepLimit -> "took too many steps"
+        Cancelled -> "was cancelled"
+        OutOfMemory -> "ran out of memory"
+        _ -> s"failed: ${why}"
+```
+
+prints `ran`, then the refusal of `slate:crypto`, then `took too many steps`, and `ran` again.
+
+- `restricted(heap_bytes)` makes an interpreter whose scripts compute anything and touch nothing. What
+  is off, what `allow` and `deny` change, and what this does and does not protect are as
+  [Running a script you do not trust](#running-a-script-you-do-not-trust) says. The heap is 64 MiB
+  where none is given.
+- `set_step_limit(n)` bounds each later run, as [Stopping a run](#stopping-a-run) describes. **A
+  restricted interpreter has no limit until you set one.**
+- **Every function you define is a way out of the fence**, and its arguments are the script's to choose.
+- **`canceller` is what another thread stops a run with**, and the only part of an interpreter another
+  thread may hold. `cancel()` stops what is running, or the next run where nothing is. It is safe at
+  any time: once the interpreter has gone it does nothing.
+
+```sysl
+import dev.slatelang.slate.host.restricted
+import sh.sysl.libuv
+
+main()
+    val s = restricted().unwrap()
+    val stop = s.canceller
+    val watch = libuv.thread(() ->
+        libuv.sleep(100)
+        stop.cancel()).unwrap()
+
+    s.eval("forever.sl", "while true\n    1") match
+        Ok(_) -> println("ran")
+        Err(why) -> println(s"${why}")
+
+    watch.join().unwrap()
+end main
+```
+
+This one's manifest depends on `github.com/sysl-lang/libuv` as well, which is where its thread comes
+from. It prints `error: this program was cancelled by its host`, with the line the script had reached.
+
+### An event loop of your own
+
+`set_manual_loop(true)` makes `eval` and `call` return at the first thing they would wait for, and
+leaves the waiting to you. `pump()` turns the loop once without waiting and answers whether anything is
+still outstanding; `run_until_idle()` turns it until nothing is. `loop_fd()` is the descriptor to poll
+and `loop_timeout()` how many milliseconds may pass before the next `pump`, as
+[The event loop](#the-event-loop) describes. A `call` that has not finished answers its promise, as
+`Other`.
 
 `examples/package/` in the repository is a whole program built this way, and `scripts/package-check.sh`
 builds and runs it.
