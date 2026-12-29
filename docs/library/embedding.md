@@ -35,7 +35,8 @@ clang main.c -I. libslate.a -luv -llmdb -lnghttp2 -lssl -lcrypto -lsqlite3 -lm $
 ```
 
 The lists above are those of a build with every default feature on; read them off your own build
-rather than off this page, since a build with fewer features names fewer libraries.
+rather than off this page, since a build with fewer features names fewer libraries. A host that wants no
+OpenSSL builds with `--no-default-features` and names the features it does want, leaving out `tls`.
 
 The archive is native objects, so any C toolchain links it: gcc or clang, with GNU ld, lld or the
 macOS linker, and nothing added to the line above. A host that links with clang and lld and wants
@@ -603,9 +604,9 @@ end main
 runs in it. `run_bytes` answers the status `slate <file>` would have exited with, and hands the
 program's output and slate's complaints to the two functions given last.
 
-- **The machine that builds it needs what building slate needs**: `pkg-config`, OpenSSL, libuv, and the
-  library behind each feature that is on. `slate { path = "../slate", default_features = false }` leaves
-  the optional six out, and `features = [lmdb]` beside it puts one back.
+- **The machine that builds it needs what building slate needs**: `pkg-config`, libuv, and the library
+  behind each feature that is on. `slate { path = "../slate", default_features = false }` leaves the
+  optional seven out, OpenSSL among them, and `features = [tls, lmdb]` beside it puts two back.
 - **Your own manifest sets `optimization`, `lto` and `link`.** sysl reads those from the project being
   built and from no dependency.
 - **The names of the C functions above are taken.** A program exporting a `slate_free` of its own is

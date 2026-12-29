@@ -48,10 +48,11 @@ Anywhere else, build it from source — a clone and one command, given [sysl](ht
 
 Building from source wants eight libraries installed — `openssl@3`, `libuv`, `brotli`, `hiredis`,
 `nghttp2`, `zstd`, `lmdb` and `webp` — and sysl refuses before it compiles anything if one of them is
-missing. Six of the eight are **features**, so a build can leave them out:
+missing. All but `libuv` are **features**, so a build can leave them out:
 
 | feature | what goes with it |
 |---|---|
+| `tls` | OpenSSL: `https` for `fetch` and `slate:http`, `startTls`, `wss`, the RS, PS and ES algorithms of `slate:jwt`, and `slate install` from the network |
 | `http2` | `slate:nghttp2`, and `slate:http` stops speaking HTTP/2 — it still serves HTTP/1.1 unchanged |
 | `redis` | `slate:redis` |
 | `lmdb` | `slate:lmdb` |
@@ -59,27 +60,34 @@ missing. Six of the eight are **features**, so a build can leave them out:
 | `brotli` | `slate:brotli`, and `Content-Encoding: br` |
 | `webp` | `slate:image`'s WebP half — the other five names are vendored stb and stay |
 
-All six are on by default, so the released binary and an ordinary `sysl build .` are exactly what they
-have always been. To leave some out, name the ones you want:
+All seven are on by default, so the released binary and an ordinary `sysl build .` have every one of
+them. To leave some out, name the ones you want:
 
 ```
-sysl build . --no-default-features --features http2,brotli
+sysl build . --no-default-features --features tls,http2,brotli
 ```
 
-`server` is the five an API server usually wants — `http2`, `redis`, `lmdb`, `brotli` and `zstd` — so a
-build with no image codec is:
+`server` is the six an API server usually wants — `tls`, `http2`, `redis`, `lmdb`, `brotli` and `zstd` —
+so a build with no image codec is:
 
 ```
 sysl build . --no-default-features --features server
 ```
 
-The remaining two are not features and cannot be left out: `openssl@3` and `libuv` are what TLS and the
-event loop are made of. SQLite is the machine's own and costs nothing, and `slate:regex` carries its own
-engine, so there is nothing to install for it either.
+A build without `tls` links no OpenSSL. Plain TCP, `http` in both directions, every digest, HMAC and the
+HS algorithms work in it as they do in any other, `http2` still brings `slate:nghttp2`, and whatever
+needs TLS is refused with an error that names the feature — never carried in the clear:
+
+```
+an `https` fetch is not in this build -- it is behind the `tls` feature, so build with `--features tls`
+```
+
+`libuv` is what the event loop is made of, so it is in every build. SQLite is the machine's own and
+costs nothing, and `slate:regex` carries its own engine, so there is nothing to install for it either.
 
 ### The desktop build
 
-**There is a seventh feature, `webview`, and it is the one that is _not_ on by default.** It carries
+**There is an eighth feature, `webview`, and it is the one that is _not_ on by default.** It carries
 [`slate:window`](docs/library/window.md) — a desktop window with a web page in it, over the platform's
 own web view — and it is out of `default` deliberately: a server does not want a window, and putting
 it in would add a library to what everybody installing slate has to have and a line to the Homebrew

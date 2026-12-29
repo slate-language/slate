@@ -29,7 +29,9 @@ and the RS256-public-key-used-as-an-HMAC-secret confusion turns a *published* ke
 **The caller says what it expects, the header is compared against it before a signature is checked at all**,
 and a token that disagrees is refused there.
 
-HS256/384/512, RS, PS and ES.
+HS256/384/512, RS, PS and ES. The last three are OpenSSL's, so they are behind the `tls` build feature,
+which is on by default; in a build without it, signing or checking with one is a fault that names the
+feature, and the HS algorithms work.
 
 ## Three arguments and no options object
 
