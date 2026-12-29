@@ -1,0 +1,278 @@
+module dev.slatelang.slate.host
+
+import dev.slatelang.slate.{ValueHandle, embed_release, embed_show, embed_show_len, host_value, identical, on_vm}
+import dev.slatelang.slate.{plain_name, real_text}
+import sh.sysl.parsing.{point, write_quoted}
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.BigInt
+import sysl.text.{StrBuilder, Text, from_utf8_unchecked, str_builder}
+
+/** A slate value outside slate: what a call answers, what a host function is given, and what either
+ * may be handed. It owns everything in it, so it is as good after the interpreter has gone as before.
+ *
+ * What has no such form -- a function, a class instance, a set, a date -- is `Other`, which holds
+ * the value where it is.
+ */
+enum HostValue
+    Null
+    Bool(b: bool)
+    Int(n: long)
+
+    /** An integer wider than 64 bits. One that fits is always an `Int`. */
+    Big(n: BigInt)
+
+    /** A number written with a point. `1.0` is a `Real` and `1` an `Int`, as they are two kinds in slate. */
+    Real(x: real)
+    Text(s: string)
+    Bytes(data: Buf[u8])
+    List(items: Buf[HostValue])
+
+    /** An object's fields, in the order they were first written. */
+    Record(fields: Buf[Field])
+
+    /** A value that stays in its interpreter. */
+    Other(r: Ref)
+
+    as_bool(self) -> Option[bool] = self match
+        Bool(b) -> Some(b)
+        _ -> None
+
+    as_int(self) -> Option[long] = self match
+        Int(n) -> Some(n)
+        _ -> None
+
+    /** The number this is, an integer included. */
+    as_real(self) -> Option[real] = self match
+        Real(x) -> Some(x)
+        Int(n) -> Some(real(n))
+        _ -> None
+
+    as_text(self) -> Option[string] = self match
+        Text(s) -> Some(s)
+        _ -> None
+
+    as_bytes(self) -> Option[Buf[u8]] = self match
+        Bytes(data) -> Some(data)
+        _ -> None
+
+    as_list(self) -> Option[Buf[HostValue]] = self match
+        List(items) -> Some(items)
+        _ -> None
+
+    as_ref(self) -> Option[Ref] = self match
+        Other(r) -> Some(r)
+        _ -> None
+
+    /** The field called `name`, where this is a record that has one. */
+    get(self, name: string) -> Option[HostValue]
+        self match
+            Record(fields) ->
+                for i in 0..<fields.len()
+                    if fields[i].name == name then return Some(fields[i].value)
+            _ -> ()
+
+        None
+    end get
+
+    /** What kind of value this is, for a sentence: `text`, `an integer`, `a record`. */
+    kind(self) -> string = self match
+        Null -> "null"
+        Bool(_) -> "a boolean"
+        Int(_) -> "an integer"
+        Big(_) -> "an integer"
+        Real(_) -> "a real"
+        Text(_) -> "text"
+        Bytes(_) -> "bytes"
+        List(_) -> "a list"
+        Record(_) -> "a record"
+        Other(_) -> "a value slate keeps"
+end HostValue
+
+/** One field of a `Record`. */
+struct Field
+    name: string
+    value: HostValue
+
+/** A list of `items`. */
+list(items: []const HostValue) -> HostValue
+    var held: Buf[HostValue] = buf()
+
+    held.extend(items)
+    List(held)
+
+/** A record of `fields`, in that order: `record([("width", Int(3)), ("name", Text("box"))])`. */
+record(fields: []const (string, HostValue)) -> HostValue
+    var held: Buf[Field] = buf()
+
+    for i in 0..<fields.len do held.push(Field(fields[i].0, fields[i].1))
+
+    Record(held)
+end record
+
+/** Two values are equal where they are the same kind and hold equal things: `Int(1)` is not
+ * `Real(1.0)`, and two records are equal only with their fields in the same order. Two `Other`s are
+ * equal where they hold the very same value.
+ */
+impl Eq for HostValue
+    eq(self, rhs: HostValue) -> bool = self match
+        Null -> rhs match
+            Null -> true
+            _ -> false
+        Bool(a) -> rhs match
+            Bool(b) -> a == b
+            _ -> false
+        Int(a) -> rhs match
+            Int(b) -> a == b
+            _ -> false
+        Big(a) -> rhs match
+            Big(b) -> a == b
+            _ -> false
+        Real(a) -> rhs match
+            Real(b) -> a == b
+            _ -> false
+        Text(a) -> rhs match
+            Text(b) -> a == b
+            _ -> false
+        Bytes(a) -> rhs match
+            Bytes(b) -> a.view() == b.view()
+            _ -> false
+        List(a) -> rhs match
+            List(b) -> same_items(a, b)
+            _ -> false
+        Record(a) -> rhs match
+            Record(b) -> same_fields(a, b)
+            _ -> false
+        Other(a) -> rhs match
+            Other(b) -> a == b
+            _ -> false
+
+private same_items(a: Buf[HostValue], b: Buf[HostValue]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i] != b[i] then return false
+
+    true
+end same_items
+
+private same_fields(a: Buf[Field], b: Buf[Field]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if a[i].name != b[i].name || a[i].value != b[i].value then return false
+
+    true
+end same_fields
+
+/** As slate prints it: text bare on its own and quoted inside a list or a record. */
+impl Display for HostValue
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(written(self), out, fmt)
+
+impl Debug for HostValue
+    debug(self, out: *Writer, fmt: FormatSpec) = display_str(written(self), out, fmt)
+
+private written(v: HostValue) -> string
+    var out = str_builder()
+
+    write(&out, v, false)
+    out.finish()
+
+private write(out: *StrBuilder, v: HostValue, quoted: bool) -> unit = v match
+    Null -> out.push("null")
+    Bool(b) -> out.push(if b then "true" else "false")
+    Int(n) -> out.push(n.to_string())
+    Big(n) -> out.push(n.to_string())
+    Real(x) -> out.push(real_text(x))
+    Text(s) -> out.push(if quoted then quoted_text(s) else s)
+    Bytes(data) -> out.push(s"<bytes ${data.len()}>")
+    List(items) ->
+        out.push("[")
+
+        for i in 0..<items.len()
+            if i > 0 then out.push(", ")
+
+            write(out, items[i], true)
+
+        out.push("]")
+    Record(fields) ->
+        out.push("{")
+
+        for i in 0..<fields.len()
+            if i > 0 then out.push(", ")
+
+            out.push(if plain_name(fields[i].name) then fields[i].name else quoted_text(fields[i].name))
+            out.push(": ")
+            write(out, fields[i].value, true)
+
+        out.push("}")
+    Other(r) -> out.push(r.show())
+
+private quoted_text(s: string) -> string = write_quoted(s, u8('"'))
+
+// -- a value that stays where it is ----------------------------------------------------------------
+
+// One hold on a slate value, given back when nothing here names it any more.
+//
+// **It does not keep the interpreter**, which a host function holding one would otherwise keep alive
+// through itself: an interpreter owns its host functions, and they own what they capture.
+private[host] struct Hold
+    owner: weak Slate
+    id: ValueHandle
+
+impl Drop for Hold
+    drop(self) = self.owner.get() match
+        Some(s) -> embed_release(s.h, self.id)
+        None -> ()
+
+/** A value that stays in its interpreter: a function a script defined, an instance of one of its
+ * classes, or anything else, held for as long as a copy of this is.
+ *
+ * **It does not keep the interpreter alive.** Once that has gone, a call answers a `Failure` saying so
+ * and `show` answers an empty string.
+ */
+struct Ref
+    private[host] held: &Hold
+
+    /** Call it with `args`, exactly as `Slate.call` does. */
+    call(self, args: []const HostValue = []) -> Result[HostValue, Failure] = self.held.owner.get() match
+        Some(s) -> s.call_held(self.held.id, args)
+        None -> Err(gone())
+
+    /** The value copied out of slate, or `Other` again where it has no form outside it. One that holds
+     * itself, or is nested past `MostNested`, is refused.
+     */
+    value(self) -> Result[HostValue, Failure] = self.held.owner.get() match
+        Some(s) -> s.copy_held(self.held.id)
+        None -> Err(gone())
+
+    /** The value as slate's own diagnostics write it: `Point(3, 4)`, `<function area>`. */
+    show(self) -> string = self.held.owner.get() match
+        Some(s) ->
+            val at = embed_show(s.h, self.held.id)
+
+            from_utf8_unchecked(at[0..<embed_show_len(s.h)]).copy()
+        None -> ""
+end Ref
+
+private gone() -> Failure = Failure(Failed, "the interpreter this value belongs to has gone")
+
+/** Two are equal where they hold the very same value of one interpreter: two names for one function,
+ * and not two functions that would answer alike.
+ */
+impl Eq for Ref
+    eq(self, rhs: Ref) -> bool
+        val mine = self.held.owner.get() match
+            Some(s) -> s.h
+            None -> return false
+        val theirs = rhs.held.owner.get() match
+            Some(s) -> s.h
+            None -> return false
+
+        mine == theirs && on_vm(mine, () -> identical(host_value(self.held.id), host_value(rhs.held.id), point(0)))
+    end eq
+
+impl Display for Ref
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.show(), out, fmt)
+
+impl Debug for Ref
+    debug(self, out: *Writer, fmt: FormatSpec) = display_str(self.show(), out, fmt)

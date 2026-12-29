@@ -1,0 +1,325 @@
+module dev.slatelang.slate.host
+@tests
+
+import sh.sysl.libuv
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// Who holds what, and for how long: an interpreter used from inside its own functions, dropped from
+// inside one, and outlived by everything that came out of it. These are the tests to run under
+// AddressSanitizer.
+
+// Something a closure captures that says when it went.
+private struct Witness
+    to: &Tally
+
+private struct Tally
+    gone: int
+
+impl Drop for Witness
+    drop(self) = self.to.gone += 1
+
+// A name for an interpreter that a host function can take away.
+private struct Shelf
+    s: Option[&Slate]
+    r: Option[Ref]
+    printed: Buf[string]
+
+private shelf(s: Option[&Slate]) -> &Shelf = Shelf(s, None, buf())
+
+@test
+AN_INTERPRETER_AND_ALL_ITS_FUNCTIONS_KEEP_GO_WITH_ITS_LAST_REFERENCE()
+    val tally: &Tally = Tally(0)
+
+    lived_and_went(tally)
+    assert_eq(tally.gone, 2)
+
+private lived_and_went(tally: &Tally)
+    val s = slate(16777216).unwrap()
+    val a: &Witness = Witness(tally)
+    val b: &Witness = Witness(tally)
+
+    s.define("f", args -> Ok(Int(a.to.gone))).unwrap()
+    s.on_output(line -> assert_eq(line, string_of(b)))
+    s.eval("host.sl", "print(f())").unwrap()
+
+    val again = s
+
+    assert_eq(again.call("f", []).unwrap(), Int(0))
+end lived_and_went
+
+private string_of(w: &Witness) -> string = s"${w.to.gone}"
+
+// `n` of them made and dropped, each having run something and holding a timer it never waited for.
+@test
+MANY_INTERPRETERS_ARE_MADE_AND_DROPPED_IN_TURN()
+    for i in 0..<100
+        val s = restricted(1048576).unwrap()
+
+        s.set_manual_loop(true)
+        s.eval("host.sl", s"val n = ${i}\nsetTimeout(() -> 1, 3600000)").unwrap()
+        assert_eq(held(s, "n"), Int(long(i)))
+
+@test
+A_HOST_FUNCTION_CALLS_BACK_INTO_THE_INTERPRETER_IT_WAS_CALLED_FROM()
+    val s = slate(16777216).unwrap()
+    val here: weak Slate = s
+
+    s.define("twice", args -> here.get().unwrap().call("double", [args.at(0)]).map_err(f -> f.message)).unwrap()
+    s.eval("host.sl", "double(n) = n * 2\nval got = twice(twice(5)) + 2").unwrap()
+    assert_eq(held(s, "got"), Int(22))
+
+@test
+A_FUNCTION_HANDED_TO_A_HOST_FUNCTION_IS_CALLED_BACK_AND_ITS_FAULT_COMES_THROUGH_BOTH()
+    val s = slate(16777216).unwrap()
+
+    s.define("each", args ->
+        val items = args.list(0)?
+        val f = args.ref_at(1)?
+        var out: Buf[HostValue] = buf()
+
+        for i in 0..<items.len()
+            f.call([items[i]]) match
+                Ok(v) -> out.push(v)
+                Err(why) -> return Err(why.message)
+
+        Ok(List(out))).unwrap()
+
+    s.eval("host.sl", "val got = each([1, 2], n -> n * 10)\nval bad = n -> print(n.x.y)\nval said = each([1], bad) catch e -> e.message").unwrap()
+    assert_eq(held(s, "got"), list([Int(10), Int(20)]))
+
+    val said = held(s, "said").as_text().unwrap()
+
+    assert(said.contains("host.sl:2:"), said)
+end A_FUNCTION_HANDED_TO_A_HOST_FUNCTION_IS_CALLED_BACK_AND_ITS_FAULT_COMES_THROUGH_BOTH
+
+// Every method a host function might reach for, from inside one: what works does, and what cannot says
+// why; and the program the function was called from goes on.
+@test
+WHAT_CANNOT_BE_DONE_FROM_INSIDE_A_HOST_FUNCTION_IS_REFUSED_AND_THE_RUN_GOES_ON()
+    val s = slate(16777216).unwrap()
+    val here: weak Slate = s
+    val said = shelf(None)
+
+    s.define("inside", args ->
+        val me = here.get().unwrap()
+
+        said.printed.push(failed(me.eval("inner.sl", "val x = 1")).message)
+        said.printed.push(failed(me.pump()).message)
+        said.printed.push(failed(me.run_until_idle()).message)
+        said.printed.push(me.allow("slate:fs").unwrap_err())
+        me.define("later", more -> Ok(Int(9))).unwrap()
+        me.seed(7)
+        me.set_step_limit(1000000)
+        me.global("before").unwrap().value().map_err(f -> f.message)).unwrap()
+
+    s.eval("host.sl", "val before = 4\nval got = inside() + before").unwrap()
+    assert_eq(held(s, "got"), Int(8))
+    assert_eq(s.call("later", []).unwrap(), Int(9))
+    assert_eq(said.printed[0], "`eval` cannot run a program from inside a host function -- call `call` instead")
+    assert(said.printed[1].contains("`pump` cannot turn the loop from inside a host function"), said.printed[1])
+    assert(said.printed[2].contains("`run_until_idle` cannot turn the loop"), said.printed[2])
+    assert(said.printed[3].contains("`allow` is for an interpreter `restricted` made"), said.printed[3])
+end WHAT_CANNOT_BE_DONE_FROM_INSIDE_A_HOST_FUNCTION_IS_REFUSED_AND_THE_RUN_GOES_ON
+
+// The function a line is printed to stands inside the run too, with the program's machine under it.
+@test
+FROM_INSIDE_on_output_A_CALL_WORKS_AND_A_PROGRAM_IS_REFUSED()
+    val s = slate(16777216).unwrap()
+    val here: weak Slate = s
+    val seen = shelf(None)
+
+    s.eval("host.sl", "shout(s) = s.toUpperCase()").unwrap()
+    s.on_output(line ->
+        val me = here.get().unwrap()
+
+        seen.printed.push(s"${me.call("shout", [Text(line)]).unwrap()}")
+        seen.printed.push(failed(me.eval("inner.sl", "val x = 1")).message))
+    s.eval("host.sl", "tell(n)\n    print(\"line\")\n    n * 2\nval xs = [1, 2, 3].map(tell)").unwrap()
+
+    assert_eq(seen.printed.len(), 6)
+    assert_eq(seen.printed[4], "LINE")
+    assert(seen.printed[5].contains("`eval` cannot run a program"), seen.printed[5])
+    assert_eq(held(s, "xs"), list([Int(2), Int(4), Int(6)]))
+end FROM_INSIDE_on_output_A_CALL_WORKS_AND_A_PROGRAM_IS_REFUSED
+
+@test
+THE_LAST_REFERENCE_MAY_BE_DROPPED_FROM_INSIDE_A_HOST_FUNCTION()
+    val tally: &Tally = Tally(0)
+
+    dropped_inside(tally)
+    assert_eq(tally.gone, 1)
+
+private dropped_inside(tally: &Tally)
+    val on = shelf(Some(slate(16777216).unwrap()))
+    val w: &Witness = Witness(tally)
+
+    on.s.unwrap().define("drop", args ->
+        on.s = None
+        on.r = Some(args.ref_at(0).unwrap())
+        Ok(Int(w.to.gone))).unwrap()
+
+    // `on.s` is the only name for it, and the run is made through that name.
+    on.s match
+        Some(s) -> s.eval("host.sl", "val held = [\"kept\"]\nval n = drop(() -> held)\nval xs = [1, 2, 3].map(x -> x + n)\nprint(xs.length)").unwrap()
+        None -> panic("there is one")
+
+    assert(on.s.is_none())
+
+    val f = failed(on.r.unwrap().call([]))
+
+    assert_eq(f.outcome, Failed)
+    assert_eq(f.message, "the interpreter this value belongs to has gone")
+end dropped_inside
+
+// The same through a held function and through a call by name, each of which keeps it as `eval` does.
+@test
+A_CALL_KEEPS_THE_INTERPRETER_IT_IS_MADE_ON()
+    val on = shelf(Some(slate(16777216).unwrap()))
+
+    on.s.unwrap().define("drop", args ->
+        on.s = None
+        Ok(Null)).unwrap()
+    on.s.unwrap().eval("host.sl", "go(n)\n    drop()\n    [n, n + 1]").unwrap()
+
+    val go = on.s.unwrap().global("go").unwrap()
+
+    assert_eq(go.call([Int(1)]).unwrap(), list([Int(1), Int(2)]))
+    assert(on.s.is_none())
+    assert_eq(go.show(), "")
+    assert(go.value().is_err())
+    assert(go != go, "what has gone is equal to nothing")
+end A_CALL_KEEPS_THE_INTERPRETER_IT_IS_MADE_ON
+
+@test
+ONE_INTERPRETER_IS_MADE_USED_AND_DROPPED_INSIDE_ANOTHERS_HOST_FUNCTION()
+    val s = slate(16777216).unwrap()
+
+    s.define("elsewhere", args ->
+        val other = restricted(1048576).unwrap()
+
+        other.define("up", more -> Ok(Int(more.int(0)? + 1))).unwrap()
+        other.eval("other.sl", args.text(0)?).map_err(f -> f.message)?
+        other.global("answer").unwrap().value().map_err(f -> f.message)).unwrap()
+
+    s.eval("host.sl", "val a = elsewhere(\"val answer = up(41)\")\nval b = [1, 2].map(n -> elsewhere(\"val answer = up(\" + string(n) + \")\"))").unwrap()
+    assert_eq(held(s, "a"), Int(42))
+    assert_eq(held(s, "b"), list([Int(2), Int(3)]))
+
+    val f = failed(s.eval("host.sl", "elsewhere(\"nobody\")"))
+
+    assert(f.message.contains("other.sl:1"), f.message)
+end ONE_INTERPRETER_IS_MADE_USED_AND_DROPPED_INSIDE_ANOTHERS_HOST_FUNCTION
+
+@test
+TWO_INTERPRETERS_ON_ONE_THREAD_TAKE_TURNS_AND_CALL_INTO_EACH_OTHER()
+    val a = slate(16777216).unwrap()
+    val b = slate(16777216).unwrap()
+    val to_a: weak Slate = a
+    val to_b: weak Slate = b
+
+    // Each asks the other for one less, down to nothing.
+    a.define("over", args -> to_b.get().unwrap().call("down", [args.at(0)]).map_err(f -> f.message)).unwrap()
+    b.define("over", args -> to_a.get().unwrap().call("down", [args.at(0)]).map_err(f -> f.message)).unwrap()
+
+    val program = "var calls = 0\ndown(n)\n    calls = calls + 1\n    if n == 0 then [] else [n, ...over(n - 1)]"
+
+    a.eval("a.sl", program).unwrap()
+    b.eval("b.sl", program).unwrap()
+
+    for i in 0..<3
+        assert_eq(a.call("down", [Int(4)]).unwrap(), list([Int(4), Int(3), Int(2), Int(1)]))
+        a.eval("a.sl", s"val turn${i} = calls").unwrap()
+        assert_eq(b.call("down", [Int(1)]).unwrap(), list([Int(1)]))
+
+    assert_eq(held(a, "calls"), Int(12))
+    assert_eq(held(b, "calls"), Int(9))
+end TWO_INTERPRETERS_ON_ONE_THREAD_TAKE_TURNS_AND_CALL_INTO_EACH_OTHER
+
+@test
+A_SCRIPT_AND_ITS_HOST_CALLING_EACH_OTHER_FOR_EVER_ARE_STOPPED_WITH_A_SENTENCE()
+    val s = slate(16777216).unwrap()
+    val here: weak Slate = s
+
+    val first = shelf(None)
+
+    // The innermost call is refused first, and what it says is kept before it is wrapped in turn by
+    // every call around it.
+    s.define("host", args -> here.get().unwrap().call("script").map_err(f ->
+        first.printed.push(f.message)
+        "that did not work")).unwrap()
+
+    val f = failed(s.eval("host.sl", "script() = host()\nscript()"))
+
+    assert_eq(f.outcome, Failed)
+    assert(first.printed.len() > 5, "it went some way in")
+    assert(first.printed[0].contains("nested deeper than slate will go"), first.printed[0])
+    assert(f.message.contains("that did not work"), f.message)
+    s.eval("host.sl", "val fine = 1").unwrap()
+
+@test
+A_VALUE_OF_ONE_INTERPRETER_IS_REFUSED_BY_ANOTHER()
+    val a = with_program("f() = 1")
+    val b = with_program("same(x) = x")
+    val f = a.global("f").unwrap()
+
+    assert(failed(b.call("same", [Other(f)])).message.contains("argument 1 of a call cannot be handed to slate: it holds a value of another interpreter"))
+    b.define("foreign", args -> Ok(list([Other(f)]))).unwrap()
+    assert(failed(b.eval("host.sl", "foreign()")).message.contains("what `foreign` answered cannot be handed to slate"))
+end A_VALUE_OF_ONE_INTERPRETER_IS_REFUSED_BY_ANOTHER
+
+// -- another thread --------------------------------------------------------------------------------
+
+@test
+ANOTHER_THREAD_STOPS_A_SCRIPT_THAT_NEVER_ENDS()
+    val s = with_program("val before = 7")
+    val stop = s.canceller
+    val t = libuv.thread(() ->
+        libuv.sleep(30)
+        stop.cancel()).unwrap()
+    val f = failed(s.eval("host.sl", "while true\n    1"))
+
+    t.join().unwrap()
+    assert_eq(f.outcome, Cancelled)
+    assert(f.message.contains("cancelled by its host"), f.message)
+    s.eval("host.sl", "val after = before + 1").unwrap()
+    assert_eq(held(s, "after"), Int(8))
+end ANOTHER_THREAD_STOPS_A_SCRIPT_THAT_NEVER_ENDS
+
+@test
+A_CANCELLER_OUTLIVES_ITS_INTERPRETER_AND_THEN_DOES_NOTHING()
+    val stop = canceller_of_one_that_went()
+
+    stop.cancel()
+    stop.cancel()
+
+private canceller_of_one_that_went() -> &sync Canceller = with_program("val n = 1").canceller
+
+// Threads that cancel for as long as interpreters are made and dropped under them: a cancel lands
+// before a run, in one, between two, while the drop is going on, and after it.
+@test
+A_CANCEL_MAY_COME_AT_ANY_MOMENT_OF_AN_INTERPRETERS_LIFE()
+    for i in 0..<60
+        val t = one_life(u32(i % 6))
+
+        t.join().unwrap()
+
+// An interpreter made, used and gone, answering the thread that goes on cancelling it.
+private one_life(wait: u32) -> &sync libuv.Thread
+    val s = restricted(1048576).unwrap()
+    val stop = s.canceller
+    val t = libuv.thread(() -> cancel_often(stop)).unwrap()
+
+    // Which of these a cancel lands in is chance; each ends either way.
+    s.set_step_limit(20000)
+    s.eval("host.sl", "var n = 0\nwhile n < 1000\n    n = n + 1").unwrap_or(())
+    libuv.sleep(wait)
+    s.eval("host.sl", "1").unwrap_or(())
+    t
+end one_life
+
+private cancel_often(stop: &sync Canceller)
+    for i in 0..<400
+        stop.cancel()
+
+        if i % 50 == 0 then libuv.sleep(1)

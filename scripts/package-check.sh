@@ -33,16 +33,18 @@ version=$(sed -n 's/^ *version *= *"\(.*\)".*/\1/p' "$root/sysl.hocon" | head -1
 cat > expected.txt <<EOF
 slate $version
 [slate] [1, 4, 9]
-[slate] ["one"]
-hello.sl: 0
-broken.sl: 1
+sizes: [{name: "door", area: 9}]
+area of the first: 9
+files.sl: refused
+forever.sl: stopped by the step limit
+after.sl: ran
 EOF
 
 ./host > out.txt
 
 # The refused program's report is drawn over several lines; what is held here is that it arrived, and
 # named the file it is about.
-if ! diff <(grep -E '^(slate |\[slate\]|[a-z]+\.sl: )' out.txt) expected.txt; then
+if ! diff <(grep -E '^(slate |\[slate\]|sizes: |area |[a-z]+\.sl: )' out.txt) expected.txt; then
     echo "package-check: the program printed something else (see $work/out.txt)" >&2
     exit 1
 fi

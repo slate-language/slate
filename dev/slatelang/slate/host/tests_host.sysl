@@ -1,0 +1,312 @@
+module dev.slatelang.slate.host
+@tests
+
+import sh.sysl.libuv
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// A sysl program holding an interpreter: running, calling, defining, limiting, and being told what went
+// wrong. `tests_host_values.sysl` is what crosses, and `tests_host_lives.sysl` who holds what.
+
+// An interpreter with `program` run in it.
+//
+// Not `private`, and nor are the two below: every test of this module uses them.
+with_program(program: string) -> &Slate
+    val s = slate(16777216).unwrap()
+
+    s.eval("host.sl", program).unwrap()
+    s
+end with_program
+
+// How a run that should have failed did.
+failed[T](r: Result[T, Failure]) -> Failure = r match
+    Ok(_) -> panic("this was to fail, and did not")
+    Err(f) -> f
+
+// What the session's `name` holds, copied out.
+held(s: &Slate, name: string) -> HostValue = s.global(name).unwrap().value().unwrap()
+
+// Lines as they are printed. A closure that is kept has a copy of what it captures, so this is held
+// by reference.
+private struct Lines
+    all: Buf[string]
+
+private listening(s: &Slate) -> &Lines
+    val to: &Lines = Lines(buf())
+
+    s.on_output(line -> to.all.push(line))
+    to
+
+// -- running and calling ---------------------------------------------------------------------------
+
+@test
+A_PROGRAM_RUNS_AND_THE_NEXT_ONE_SEES_WHAT_IT_DEFINED()
+    val s = slate().unwrap()
+
+    s.eval("one.sl", "val n = 6\ndouble(x) = x * 2").unwrap()
+    s.eval("two.sl", "val m = double(n + 15)").unwrap()
+    assert_eq(held(s, "m"), Int(42))
+
+@test
+A_FAILURE_CARRIES_WHAT_slate_SAYS_AND_THE_FILE_IT_IS_ABOUT()
+    val f = failed(slate().unwrap().eval("broken.sl", "val a = 1\nnobody(a)"))
+
+    assert_eq(f.outcome, Failed)
+    assert(f.message.contains("`nobody` is not defined"), f.message)
+    assert(f.message.contains("broken.sl:2:"), f.message)
+    assert_eq(s"${f}", f.message, "and prints as it")
+
+@test
+A_FUNCTION_IS_CALLED_BY_NAME_AND_ANSWERS_A_VALUE()
+    val s = with_program("area(w, h) = w * h\ngreet(who) = \"hello \" + who")
+
+    assert_eq(s.call("area", [Int(6), Int(7)]).unwrap(), Int(42))
+    assert_eq(s.call("greet", [Text("sysl")]).unwrap(), Text("hello sysl"))
+    assert_eq(s.global("area").unwrap().call([Int(2), Int(3)]).unwrap(), Int(6), "and by what a name holds")
+
+@test
+AN_ASYNC_FUNCTION_ANSWERS_ONCE_IT_HAS()
+    val s = with_program("async slow(n)\n    await sleep(1)\n    n + 1\nasync bad(n)\n    await sleep(1)\n    n.x.y")
+
+    assert_eq(s.call("slow", [Int(1)]).unwrap(), Int(2))
+    assert(failed(s.call("bad", [Int(1)])).message.contains("host.sl:6:"))
+
+@test
+A_CALL_THAT_CANNOT_BE_MADE_SAYS_WHY()
+    val s = with_program("val n = 5\nbad(x) = x.y.z")
+
+    assert_eq(failed(s.call("nobody", [])).message, "`call` was asked for `nobody`, and nothing here has that name")
+    assert_eq(failed(s.call("n", [])).message, "`call` was handed an integer, which is not something that can be called")
+
+    val f = failed(s.call("bad", [Int(1)]))
+
+    assert_eq(f.outcome, Failed)
+    assert(f.message.contains("host.sl:2:"), f.message)
+end A_CALL_THAT_CANNOT_BE_MADE_SAYS_WHY
+
+@test
+exit_ENDS_THE_RUN_AND_NOT_THE_PROGRAM_HOLDING_IT()
+    val s = slate(16777216).unwrap()
+    val f = failed(s.eval("host.sl", "import { exit } from slate:process\nval before = 1\nexit(3)\nval after = 2"))
+
+    assert_eq(f.outcome, Exited)
+    assert_eq(f.message, "`exit(3)` was called, which ended the program")
+    assert_eq(held(s, "before"), Int(1))
+    assert(s.global("after").is_none())
+
+    assert_eq(failed(s.eval("host.sl", "exit(0)")).outcome, Exited)
+    s.eval("host.sl", "leave() = exit(4)").unwrap()
+
+    val called = failed(s.call("leave", []))
+
+    assert_eq(called.outcome, Exited)
+    assert(called.message.contains("`exit(4)` was called, which ended this call"), called.message)
+end exit_ENDS_THE_RUN_AND_NOT_THE_PROGRAM_HOLDING_IT
+
+@test
+AN_INTERPRETER_THAT_CANNOT_BE_MADE_SAYS_WHY()
+    assert(slate(1000).unwrap_err().contains("no program fits in a heap of 1000 bytes"))
+    assert(slate(1000000000000000000).unwrap_err().contains("the system has no heap of"))
+
+// -- host functions --------------------------------------------------------------------------------
+
+@test
+A_SCRIPT_CALLS_WHAT_THE_HOST_DEFINED_AND_IT_REMEMBERS_WHAT_IT_CAPTURED()
+    val s = slate(16777216).unwrap()
+    val by = 10
+
+    s.define("area", args -> Ok(Real(args.real(0)? * args.real(1)?))).unwrap()
+    s.define("scaled", args -> Ok(Int(args.int(0)? * by))).unwrap()
+    s.define("count", args -> Ok(Int(long(args.len)))).unwrap()
+    s.eval("host.sl", "val a = area(2, 1.5)\nval xs = [1, 2].map(scaled)\nval c = [count(), count(1, 2, 3)]").unwrap()
+    assert_eq(held(s, "a"), Real(3.0))
+    assert_eq(held(s, "xs"), list([Int(10), Int(20)]))
+    assert_eq(held(s, "c"), list([Int(0), Int(3)]))
+end A_SCRIPT_CALLS_WHAT_THE_HOST_DEFINED_AND_IT_REMEMBERS_WHAT_IT_CAPTURED
+
+@test
+WHAT_A_HOST_FUNCTION_REFUSES_IS_A_FAULT_THE_SCRIPT_CAN_CATCH()
+    val s = slate(16777216).unwrap()
+
+    s.define("load", args -> Err(s"there is no part called ${args.text(0)?}")).unwrap()
+    s.eval("host.sl", "val said = load(\"wheel\") catch e -> e.message\nval wrong = [load(1) catch e -> e.message, load() catch e -> e.message]").unwrap()
+    assert_eq(held(s, "said"), Text("there is no part called wheel"))
+    assert_eq(held(s, "wrong"), list([Text("argument 1 should be text, and is an integer"), Text("argument 1 should be text, and was not given")]))
+
+    val f = failed(s.eval("model.sl", "val a = 1\nload(\"axle\")"))
+
+    assert(f.message.contains("there is no part called axle"), f.message)
+    assert(f.message.contains("model.sl:2:"), f.message)
+end WHAT_A_HOST_FUNCTION_REFUSES_IS_A_FAULT_THE_SCRIPT_CAN_CATCH
+
+@test
+A_NAME_IS_DEFINED_AGAIN_AND_ONE_NO_SCRIPT_COULD_WRITE_IS_REFUSED()
+    val s = slate(16777216).unwrap()
+
+    s.define("f", args -> Ok(Int(1))).unwrap()
+    s.eval("host.sl", "val old = f").unwrap()
+    s.define("f", args -> Ok(Int(2))).unwrap()
+    s.eval("host.sl", "val both = [old(), f()]").unwrap()
+    assert_eq(held(s, "both"), list([Int(1), Int(2)]))
+    assert_eq(s.define("two words", args -> Ok(Null)).unwrap_err(), "`define` needs a name a program can write bare, and `two words` is not one")
+
+@test
+A_VALUE_THAT_CANNOT_BE_COPIED_IS_A_FAULT_WHERE_THE_SCRIPT_HANDS_IT_OVER()
+    val s = slate(16777216).unwrap()
+
+    s.define("take", args -> Ok(Null)).unwrap()
+    s.eval("host.sl", "val a = []\npush(a, a)\nval said = take(1, a) catch e -> e.message").unwrap()
+    assert_eq(held(s, "said"), Text("argument 2 of `take` cannot be copied out of slate: it holds itself"))
+
+// -- output ----------------------------------------------------------------------------------------
+
+@test
+WHAT_A_SCRIPT_PRINTS_REACHES_THE_FUNCTION_ITS_HOST_GAVE()
+    val s = slate(16777216).unwrap()
+    val lines = listening(s)
+
+    s.eval("host.sl", "print(\"one\", 2)\nprint()\nsay() = print(\"three\")\nsetTimeout(() -> print(\"late\"), 1)").unwrap()
+    s.call("say", []).unwrap()
+    assert_eq(lines.all.len(), 4)
+    assert_eq(lines.all[0], "one 2")
+    assert_eq(lines.all[1], "")
+    assert_eq(lines.all[2], "late")
+    assert_eq(lines.all[3], "three")
+end WHAT_A_SCRIPT_PRINTS_REACHES_THE_FUNCTION_ITS_HOST_GAVE
+
+// -- scripts nobody has vouched for ----------------------------------------------------------------
+
+@test
+A_RESTRICTED_SCRIPT_COMPUTES_AND_REACHES_NOTHING()
+    val s = restricted().unwrap()
+    val lines = listening(s)
+
+    s.eval("host.sl", "print([1, 2].map(n -> n * 2))").unwrap()
+    assert_eq(lines.all[0], "[2, 4]")
+
+    val f = failed(s.eval("host.sl", "import { readFile } from slate:fs"))
+
+    assert_eq(f.outcome, Failed)
+    assert(f.message.contains("`slate:fs` is not allowed here"), f.message)
+    assert(failed(s.eval("host.sl", "fetch(\"http://localhost\")")).message.contains("not allowed"))
+end A_RESTRICTED_SCRIPT_COMPUTES_AND_REACHES_NOTHING
+
+@test
+A_HOST_ALLOWS_AND_DENIES_A_MODULE_BEFORE_THE_FIRST_RUN_AND_NOT_AFTER()
+    val s = restricted().unwrap()
+
+    s.define("f", args -> Ok(Null)).unwrap()
+    s.allow("slate:fs").unwrap()
+    s.deny("slate:time").unwrap()
+    s.eval("host.sl", "import { exists } from slate:fs").unwrap()
+    assert(failed(s.eval("host.sl", "import { now } from slate:time")).message.contains("`slate:time` is not allowed here"))
+    assert_eq(s.allow("slate:net").unwrap_err(), "`allow` has to come before the interpreter's first run, and this one has already run something")
+    assert(restricted().unwrap().allow("slate:nothing").unwrap_err().contains("slate:nothing"))
+    assert_eq(slate().unwrap().deny("slate:fs").unwrap_err(), "`deny` is for an interpreter `restricted` made, and this one may already import everything")
+end A_HOST_ALLOWS_AND_DENIES_A_MODULE_BEFORE_THE_FIRST_RUN_AND_NOT_AFTER
+
+@test
+ONE_SEED_IS_ONE_RUN_OF_RANDOM_NUMBERS()
+    assert_eq(drawn(7), drawn(7))
+    assert(drawn(7) != drawn(8))
+
+private drawn(seed: u64) -> HostValue
+    val s = restricted().unwrap()
+
+    s.seed(seed)
+    s.eval("host.sl", "val xs = [random(), random(), random()]").unwrap()
+    held(s, "xs")
+end drawn
+
+// -- stopping --------------------------------------------------------------------------------------
+
+@test
+A_STEP_LIMIT_ENDS_A_SCRIPT_THAT_WOULD_NOT_AND_THE_INTERPRETER_GOES_ON()
+    val s = with_program("forever()\n    while true\n        1\nfine() = 7")
+
+    s.set_step_limit(10000)
+
+    val f = failed(s.call("forever", []))
+
+    assert_eq(f.outcome, StepLimit)
+    assert(f.message.contains("stopped after 10000 steps"), f.message)
+    assert_eq(failed(s.eval("host.sl", "while true\n    1")).outcome, StepLimit)
+    assert_eq(s.call("fine", []).unwrap(), Int(7))
+    s.set_step_limit(0)
+    s.eval("host.sl", "for i in 0..<100000\n    i").unwrap()
+end A_STEP_LIMIT_ENDS_A_SCRIPT_THAT_WOULD_NOT_AND_THE_INTERPRETER_GOES_ON
+
+// The copy a host function is handed is work the script asked for, so a loop over it is held to the
+// same limit however few steps the loop itself takes.
+@test
+COPYING_ARGUMENTS_OUT_IS_CHARGED_TO_THE_SCRIPT()
+    val s = slate(16777216).unwrap()
+
+    s.define("take", args -> Ok(Null)).unwrap()
+    s.eval("host.sl", "val big = array(0..<50000)\nrun(v)\n    for i in 0..<100\n        take(v)").unwrap()
+    s.set_step_limit(20000)
+    s.eval("host.sl", "run(1)").unwrap()
+    assert_eq(failed(s.eval("host.sl", "run(big)")).outcome, StepLimit)
+
+@test
+A_HOST_FUNCTION_MAY_CANCEL_THE_RUN_IT_IS_CALLED_FROM_AND_NO_catch_HAS_IT()
+    val s = slate(16777216).unwrap()
+    val stop = s.canceller
+
+    s.define("enough", args ->
+        stop.cancel()
+        Err("told to stop")).unwrap()
+
+    val f = failed(s.eval("host.sl", "var n = 0\nwhile true\n    enough() catch e -> 0"))
+
+    assert_eq(f.outcome, Cancelled)
+    s.eval("host.sl", "val on = 1").unwrap()
+end A_HOST_FUNCTION_MAY_CANCEL_THE_RUN_IT_IS_CALLED_FROM_AND_NO_catch_HAS_IT
+
+@test
+RUNNING_OUT_OF_MEMORY_SPENDS_THE_INTERPRETER()
+    val s = restricted(1048576).unwrap()
+    val hoard = "val xs = []\nwhile true\n    push(xs, \"x\".repeat(1000))"
+
+    assert_eq(failed(s.eval("host.sl", hoard)).outcome, OutOfMemory)
+    assert_eq(failed(s.eval("host.sl", "1")).outcome, OutOfMemory)
+
+// -- the loop --------------------------------------------------------------------------------------
+
+@test
+A_HOST_THAT_OWNS_THE_LOOP_PUMPS_A_SCRIPTS_TIMERS()
+    val s = slate(16777216).unwrap()
+    val lines = listening(s)
+
+    s.set_manual_loop(true)
+    s.eval("host.sl", "setTimeout(() -> print(\"due\"), 20)\nasync slow()\n    await sleep(5)\n    8").unwrap()
+    assert_eq(lines.all.len(), 0)
+    assert(s.loop_timeout().unwrap() > 0)
+    assert(s.loop_fd().is_some())
+
+    val promise = s.call("slow", []).unwrap()
+
+    assert(promise.as_ref().is_some(), "a call that waits answers its promise")
+
+    while s.pump().unwrap() do libuv.sleep(1)
+
+    assert_eq(lines.all[0], "due")
+    assert_eq(promise.as_ref().unwrap().value().unwrap(), promise, "a promise has no form outside slate")
+
+    s.eval("host.sl", "setTimeout(() -> print(\"again\"), 5)").unwrap()
+    s.run_until_idle().unwrap()
+    assert_eq(lines.all[1], "again")
+end A_HOST_THAT_OWNS_THE_LOOP_PUMPS_A_SCRIPTS_TIMERS
+
+@test
+A_FAULT_IN_A_CALLBACK_COMES_FROM_THE_PUMP_THAT_RAN_IT_AND_ONCE()
+    val s = slate(16777216).unwrap()
+
+    s.set_manual_loop(true)
+    s.eval("host.sl", "val n = 1\nsetTimeout(() -> parse(n), 0)\nparse(v) = v.x.y").unwrap()
+    libuv.sleep(5)
+    assert(failed(s.pump()).message.contains("host.sl:3:"))
+    assert_eq(s.pump().unwrap(), false)
+    s.eval("host.sl", "setTimeout(() -> parse(n), 0)").unwrap()
+    assert(failed(s.run_until_idle()).message.contains("host.sl:3:"))
+    s.run_until_idle().unwrap()

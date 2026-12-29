@@ -1,0 +1,272 @@
+module dev.slatelang.slate.host
+
+import dev.slatelang.slate.{BytesAStep, Embedded, HostAsk, OutcomeCancelled, OutcomeExited, OutcomeFinished}
+import dev.slatelang.slate.{OutcomeOutOfMemory, OutcomeStepLimit, Step, Value, ValueHandle, decided, embed_error, embed_error_len}
+import dev.slatelang.slate.{embed_eval_with, embed_free, embed_loop_fd, embed_loop_timeout, embed_made, embed_outcome}
+import dev.slatelang.slate.{embed_pump, embed_run_until_idle, embed_seed, embed_set_manual_loop, embed_set_step_limit}
+import dev.slatelang.slate.{ended_by, fault, global_handle, global_value, hold, host_call, host_output, host_say}
+import dev.slatelang.slate.{host_value, on_vm, registered, release, root_mark, work}
+import sh.sysl.parsing.{Span, point}
+import sysl.buf.{Buf, buf}
+import sysl.text.{Text, from_utf8_unchecked}
+
+// slate inside a sysl program: an interpreter a program holds as it holds anything else, with values
+// that are ordinary sysl values and functions that are ordinary closures.
+//
+// **It is the C surface's own functions with sysl's types at the door**, so the two cannot drift about
+// what running a program means: a `Slate` is a counted hold on the `Embedded` a C host would have a
+// pointer to (`embed.sysl`), and what differs is only what crosses -- `copy.sysl` for values, and a
+// closure where C has a function and a pointer beside it.
+//
+// **Every method keeps the interpreter for its own length** (`val kept`), so a host function that drops
+// the last reference anybody else had leaves it standing until the run it was called from is over.
+
+/** A slate interpreter: a heap, an event loop and a session of its own, given back when the last
+ * reference to it goes.
+ *
+ * **It stays on the thread that made it**, which the compiler sees to; `canceller` is what another
+ * thread may hold. Any number may be used side by side on one thread, one from inside another's host
+ * functions included.
+ */
+struct Slate
+    private[host] h: *Embedded
+    private stop: &sync Canceller
+
+    /** Run `text` as a program, and through its timers and its `await`s to the end. `name` is what a
+     * diagnostic calls the file.
+     *
+     * Every program runs in one session: what one defines at its top level the next can use, and `call`
+     * and `global` can reach. **Not from inside a host function**, where it fails and says so; `call` is
+     * for there.
+     */
+    eval(&self, name: string, text: string) -> Result[unit, Failure]
+        val kept: &Slate = self
+        val h = kept.h
+        val status = embed_eval_with(h, text, name, line -> host_say(h, line))
+
+        if embed_outcome(h) == OutcomeExited
+            return Err(Failure(Exited, s"`exit(${status})` was called, which ended the program"))
+
+        kept.finished()
+    end eval
+
+    /** Call the function the session has under `name`, and answer what it answers once it has -- an
+     * `async` one's promise having settled. A name nothing defines is a `Failure`. A function already in
+     * hand is called with `Ref.call`.
+     */
+    call(&self, name: string, args: []const HostValue = []) -> Result[HostValue, Failure] =
+        self.called(args, () -> global_value(self.h, name) match
+            Some(f) -> Ok(f)
+            None -> Err(s"`call` was asked for `${name}`, and nothing here has that name"))
+
+    // The same for what a `Ref` of this interpreter holds.
+    private[host] call_held(&self, id: ValueHandle, args: []const HostValue) -> Result[HostValue, Failure] =
+        self.called(args, () -> Ok(host_value(id)))
+
+    /** What the session holds under `name`: a definition, an import, or something built in. It stays in
+     * slate; `Ref.value` copies it out.
+     */
+    global(&self, name: string) -> Option[Ref]
+        val found = global_handle(self.h, name)
+
+        if found == 0 then return None
+
+        val held: &Hold = Hold(self, found)
+
+        Some(Ref(held))
+    end global
+
+    /** Let every later program call `f` as `name`. An `Err` it answers is a fault at the line of the
+     * call, which the script may catch. Defining a name again replaces it. The answer is an `Err` only
+     * where `name` is not one a program can write.
+     *
+     * **`f` is kept until the interpreter goes, and everything it captures with it.** So it must not
+     * capture the interpreter itself, which would then never go: a function that needs it captures a
+     * `weak Slate`. A `Ref` keeps nothing alive and may be captured freely. **A panic in it ends the
+     * process**, as it does anywhere.
+     */
+    define(&self, name: string, f: &Fn(@keeps Args) -> Result[HostValue, string]) -> Result[unit, string]
+        val here: weak Slate = self
+
+        self.done(registered(self.h, name, (args, at) -> hosted(here, name, f, args, at)))
+    end define
+
+    /** Hand every line a program prints to `f`, without its newline. Until this is called a line goes to
+     * standard output, and a restricted script's goes nowhere. `f` is kept as `define`'s is, and what
+     * holds inside a host function holds inside it.
+     */
+    on_output(&self, f: &Fn(@keeps string) -> unit) = host_output(self.h, Some(f))
+
+    /** Let a restricted interpreter's scripts import one more built-in module, named as they name it --
+     * `slate:fs` -- or use the global `fetch`. Only before its first run.
+     */
+    allow(&self, name: string) -> Result[unit, string] = self.done(decided(self.h, "allow", name, true))
+
+    /** Take one away, by the same rules. */
+    deny(&self, name: string) -> Result[unit, string] = self.done(decided(self.h, "deny", name, false))
+
+    /** Make `random()` answer the same numbers for the same `n`, from the next one on. */
+    seed(&self, n: u64) = embed_seed(self.h, n)
+
+    /** Let each later `eval`, `call`, `pump` and `run_until_idle` take at most `n` steps; zero is no
+     * limit. A step is a statement, a turn of a loop or a call, and a builtin that does more takes more.
+     * The same script under the same limit stops at the same place on any machine.
+     */
+    set_step_limit(&self, n: u64) = embed_set_step_limit(self.h, n)
+
+    /** What another thread stops this interpreter with. */
+    canceller -> &sync Canceller = self.stop
+
+    /** Leave the event loop to the host: `eval` and `call` then return at the first thing they would
+     * wait for, and the host turns the loop with `pump`. A `call` that has not finished answers its
+     * promise, as `Other`.
+     */
+    set_manual_loop(&self, manual: bool) = embed_set_manual_loop(self.h, if manual then 1 else 0)
+
+    /** Turn the loop once without waiting, answering whether anything is still outstanding. */
+    pump(&self) -> Result[bool, Failure]
+        val kept: &Slate = self
+        val more = embed_pump(kept.h)
+
+        kept.finished()?
+        Ok(more > 0)
+    end pump
+
+    /** Turn the loop until nothing is outstanding. */
+    run_until_idle(&self) -> Result[unit, Failure]
+        val kept: &Slate = self
+
+        embed_run_until_idle(kept.h)
+        kept.finished()
+
+    /** The descriptor that is readable when `pump` has something to do, for a host's own `poll`. */
+    loop_fd(&self) -> Option[int] = some_from_zero(embed_loop_fd(self.h))
+
+    /** How many milliseconds may pass before the next `pump`; `None` where only the descriptor says. */
+    loop_timeout(&self) -> Option[int] = some_from_zero(embed_loop_timeout(self.h))
+
+    // -- what the public ones are made of --
+
+    // A call of what `find` answers, with the arguments copied in and the answer copied out inside the
+    // run, where the heap's limit and the step limit hold for them.
+    private called(&self, args: []const HostValue, find: () -> Result[Value, string]) -> Result[HostValue, Failure]
+        val kept: &Slate = self
+        var answer: HostValue = Null
+
+        host_call(kept.h, () -> kept.asked(args, find()?), v -> copied_out(kept, v) match
+            Ok(made) ->
+                answer = made.0
+                ""
+            Err(why) -> s"the answer cannot be copied out of slate: ${why}")
+
+        kept.finished()?
+        Ok(answer)
+    end called
+
+    private asked(&self, args: []const HostValue, callee: Value) -> Result[HostAsk, string]
+        var given: Buf[Value] = buf()
+
+        hold(callee)
+
+        for i in 0..<args.len
+            copied_in(self, args[i], point(0)) match
+                Ok(v) ->
+                    hold(v)
+                    given.push(v)
+                Err(Wrong(why)) -> return Err(s"argument ${i + 1} of a call cannot be handed to slate: ${why}")
+                Err(Ended(sig)) -> return Err(ended_by(sig))
+
+        Ok(HostAsk(callee, given))
+    end asked
+
+    // What a `Ref` of this interpreter holds, copied out.
+    private[host] copy_held(&self, id: ValueHandle) -> Result[HostValue, Failure] =
+        on_vm(self.h, () -> copied_out(self, host_value(id))) match
+            Ok(made) -> Ok(made.0)
+            Err(why) -> Err(Failure(Failed, s"this value cannot be copied out of slate: ${why}"))
+
+    // What the last run came to.
+    private finished(&self) -> Result[unit, Failure]
+        val came = embed_outcome(self.h)
+
+        if came == OutcomeFinished then return Ok(())
+
+        val outcome = if came == OutcomeExited then Exited
+            elif came == OutcomeStepLimit then StepLimit
+            elif came == OutcomeCancelled then Cancelled
+            elif came == OutcomeOutOfMemory then OutOfMemory
+            else Failed
+
+        Err(Failure(outcome, self.said()))
+    end finished
+
+    private done(&self, code: i32) -> Result[unit, string] = if code == 0 then Ok(()) else Err(self.said())
+
+    private said(&self) -> string = 
+        from_utf8_unchecked(embed_error(self.h)[0..<embed_error_len(self.h)]).copy()
+end Slate
+
+impl Drop for Slate
+    drop(self)
+        self.stop.part()
+        embed_free(self.h)
+
+/** An interpreter whose scripts may do all that `slate <file>` can. `heap_bytes` is the most its
+ * scripts may hold, and zero is the 256 MiB `slate` itself takes. An `Err` says why there is none: the
+ * size is too small or not to be had, or 64 are live already.
+ */
+slate(heap_bytes: usize = 0) -> Result[&Slate, string] = made(heap_bytes, false)
+
+/** An interpreter for scripts nobody has vouched for: they compute anything, and reach no file, no
+ * socket, no other process and no import but the ones that only compute. `Slate.allow` adds one. Zero
+ * is 64 MiB.
+ *
+ * **It bounds neither time nor how much it prints.** `Slate.set_step_limit` and `Slate.canceller` bound
+ * the first.
+ */
+restricted(heap_bytes: usize = 0) -> Result[&Slate, string] = made(heap_bytes, true)
+
+private made(heap_bytes: usize, fenced: bool) -> Result[&Slate, string]
+    val h = embed_made(heap_bytes, fenced, true)?
+
+    canceller_of(h) match
+        Ok(stop) -> Ok(Slate(h, stop))
+        Err(why) ->
+            embed_free(h)
+            Err(why)
+end made
+
+private some_from_zero(n: i32) -> Option[int] = if n < 0 then None else Some(int(n))
+
+// What a call of a defined function does: the arguments copied out, the closure, and what it answers
+// copied in. Each refusal is a fault at the call.
+private hosted(here: weak Slate, name: string, f: &Fn(@keeps Args) -> Result[HostValue, string], args: Buf[Value], at: Span) -> Step
+    // Whoever is running the script holds it, so there is always one.
+    val s = here.get().expect("the interpreter running this call")
+    var values: Buf[HostValue] = buf()
+
+    for i in 0..<args.len()
+        val got = copied_out(s, args[i]) match
+            Ok(made) -> made
+            Err(why) -> return fault(at, s"argument ${i + 1} of `${name}` cannot be copied out of slate: ${why}")
+
+        // Charged as a builtin is for as much work, a script being able to ask for it in a loop.
+        work(got.1 / BytesAStep, at)?
+        values.push(got.0)
+    end for
+
+    val answer = f(Args(values)) match
+        Ok(v) -> v
+        Err(why) -> return fault(at, why)
+
+    // What was being held when a copy was refused is let go of here.
+    val mark = root_mark()
+    val taken = copied_in(s, answer, at)
+
+    release(mark)
+
+    taken match
+        Ok(v) -> Ok(v)
+        Err(Wrong(why)) -> fault(at, s"what `${name}` answered cannot be handed to slate: ${why}")
+        Err(Ended(sig)) -> Err(sig)
+end hosted

@@ -1,0 +1,193 @@
+module dev.slatelang.slate.host
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.from_int
+import sysl.text.{Search, StrBuilder, str_builder}
+
+// What crosses between slate and a sysl program: every kind out and back, what stays behind as a
+// `Ref`, and the values a script can build that no copy could hold.
+
+// What slate gives back when it is handed `v`.
+private there_and_back(v: HostValue) -> HostValue = with_program("same(x) = x").call("same", [v]).unwrap()
+
+private bytes_of(xs: []const u8) -> HostValue
+    var b: Buf[u8] = buf()
+
+    b.extend(xs)
+    Bytes(b)
+
+@test
+EVERY_KIND_GOES_IN_AND_COMES_BACK_AS_ITSELF()
+    val every = list([
+        Null, Bool(true), Bool(false), Int(0), Int(-9223372036854775807), Real(1.0), Real(-0.5),
+        Text(""), Text("héllo\n"), bytes_of([0, 255, 10]), bytes_of([]), list([]), record([]),
+        record([("z", Int(1)), ("a", list([Text("deep")]))])])
+
+    assert_eq(there_and_back(every), every)
+
+@test
+AN_INTEGER_IS_AN_INTEGER_AND_A_REAL_A_REAL_ON_BOTH_SIDES()
+    val s = with_program("val i = 1\nval r = 1.0\nkinds(a, b) = [a is integer, b is integer, b is real]")
+
+    assert_eq(held(s, "i"), Int(1))
+    assert_eq(held(s, "r"), Real(1.0))
+    assert(held(s, "i") != held(s, "r"))
+    assert_eq(s.call("kinds", [Int(1), Real(1.0)]).unwrap(), list([Bool(true), Bool(false), Bool(true)]))
+
+@test
+AN_INTEGER_WIDER_THAN_64_BITS_KEEPS_EVERY_DIGIT()
+    val s = with_program("var wide = 1\nfor i in 0..<100\n    wide = wide * 2\nless(n) = n - wide")
+
+    assert_eq(s"${held(s, "wide")}", "1267650600228229401496703205376")
+    assert_eq(s.call("less", [held(s, "wide")]).unwrap(), Int(0))
+    assert_eq(there_and_back(Big(from_int(5))), Int(5), "one that fits is an Int again")
+
+@test
+A_RECORD_KEEPS_ITS_FIELDS_IN_ORDER_AND_IS_READ_BY_NAME()
+    val s = with_program("val box = { width: 3, height: 4.5, \"a b\": null }")
+    val box = held(s, "box")
+
+    assert_eq(box, record([("width", Int(3)), ("height", Real(4.5)), ("a b", Null)]))
+    assert_eq(box.get("height").unwrap().as_real().unwrap(), 4.5)
+    assert(box.get("depth").is_none())
+    assert(Int(1).get("width").is_none())
+    assert_eq(s"${box}", "{width: 3, height: 4.5, \"a b\": null}")
+
+@test
+A_VALUE_COPIED_OUT_IS_ITS_OWN()
+    val s = with_program("val xs = [1, 2]\nval b = toBytes(\"ab\")\ngrow()\n    push(xs, 3)\n    b[0] = 0\n    xs")
+    val xs = held(s, "xs")
+    val b = held(s, "b")
+
+    assert_eq(s.call("grow", []).unwrap(), list([Int(1), Int(2), Int(3)]))
+    assert_eq(xs, list([Int(1), Int(2)]))
+    assert_eq(b, bytes_of([97, 98]))
+
+@test
+A_COPY_IS_READ_AFTER_ITS_INTERPRETER_HAS_GONE()
+    val v = held(with_program("val kept = [\"a\".repeat(1000), { n: [1.5] }, toBytes(\"xyz\")]"), "kept")
+
+    assert_eq(v.as_list().unwrap()[0].as_text().unwrap().len, 1000)
+    assert_eq(v.as_list().unwrap()[1], record([("n", list([Real(1.5)]))]))
+
+// -- what stays ------------------------------------------------------------------------------------
+
+@test
+A_FUNCTION_AN_INSTANCE_AND_A_SET_STAY_IN_slate_AS_WHAT_THEY_ARE()
+    val s = with_program("class Point\n    var x: number\n    var y: number\n    sum(self) = self.x + self.y\nval p = Point(3, 4)\nval all = [n -> n + 1, p, Set([1])]\nsumOf(q) = q.sum()")
+    val all = held(s, "all").as_list().unwrap()
+
+    assert_eq(all[0].as_ref().unwrap().call([Int(1)]).unwrap(), Int(2))
+    assert_eq(s.call("sumOf", [all[1]]).unwrap(), Int(7), "an instance goes back as the very one")
+    assert_eq(all[1], Other(s.global("p").unwrap()))
+    assert(all[1] != all[0])
+    assert_eq(s"${all[2]}", "[1]")
+    assert_eq(all[1].kind(), "a value slate keeps")
+end A_FUNCTION_AN_INSTANCE_AND_A_SET_STAY_IN_slate_AS_WHAT_THEY_ARE
+
+@test
+A_NAME_NOTHING_DEFINED_IS_NONE_AND_A_BUILTIN_IS_THERE()
+    val s = with_program("val n = 1")
+
+    assert(s.global("nobody").is_none())
+    assert(s.global("print").is_some())
+    assert_eq(s.global("n").unwrap().show(), "1")
+
+// A `Ref` is all that holds the function once the script has let go of it, through collections enough
+// to have taken it; and dropping every one gives its place back.
+@test
+A_HELD_FUNCTION_SURVIVES_COLLECTIONS_AND_A_DROPPED_ONE_GIVES_ITS_PLACE_BACK()
+    val s = with_program("make(n) = () -> [n, \"kept\"]\nchurn()\n    for i in 0..<20000\n        \"x\".repeat(100) + string(i)\n    0")
+    val f = s.call("make", [Int(7)]).unwrap().as_ref().unwrap()
+
+    s.call("churn", []).unwrap()
+    assert_eq(f.call([]).unwrap(), list([Int(7), Text("kept")]))
+
+    val first = s.global("make").unwrap().held.id
+
+    for i in 0..<1000
+        val again = s.call("make", [Int(i)]).unwrap()
+
+        assert(again.as_ref().is_some())
+
+    assert_eq(s.global("make").unwrap().held.id, first, "a thousand came and went through one place")
+end A_HELD_FUNCTION_SURVIVES_COLLECTIONS_AND_A_DROPPED_ONE_GIVES_ITS_PLACE_BACK
+
+// -- what no copy could hold -----------------------------------------------------------------------
+
+private refusal(program: string) -> string
+    val s = with_program(program)
+    val said = failed(s.call("f", [])).message
+
+    // The interpreter is as good as it was, and the value may still be held where it is.
+    s.eval("host.sl", "val x = f()").unwrap()
+    assert_eq(failed(s.global("x").unwrap().value()).outcome, Failed)
+    said
+end refusal
+
+@test
+A_VALUE_THAT_HOLDS_ITSELF_IS_REFUSED_IN_A_SENTENCE()
+    assert_eq(refusal("f()\n    val a = []\n    push(a, 1)\n    push(a, a)\n    a"), "the answer cannot be copied out of slate: it holds itself")
+    assert(refusal("f()\n    val o = { a: null }\n    val p = { up: [o] }\n    o.a = p\n    p").contains("it holds itself"))
+
+@test
+A_VALUE_NESTED_PAST_THE_LIMIT_IS_REFUSED_AND_ONE_AT_IT_CROSSES()
+    val s = with_program("nest(n)\n    var a = 1\n    for i in 0..<n\n        a = [a]\n    a\ndepth(v)\n    var n = 0\n    var a = v\n    while a is array\n        a = a[0]\n        n = n + 1\n    n")
+    val deepest = s.call("nest", [Int(long(MostNested))]).unwrap()
+
+    assert_eq(s.call("depth", [deepest]).unwrap(), Int(long(MostNested)))
+    assert(failed(s.call("nest", [Int(long(MostNested) + 1)])).message.contains("nested more than 200 deep"))
+    assert(failed(s.call("nest", [Int(20000)])).message.contains("nested more than 200 deep"))
+    assert(failed(s.call("depth", [list([deepest])])).message.contains("argument 1 of a call cannot be handed to slate: it is nested more than 200 deep"))
+    assert_eq(s.call("depth", [Int(0)]).unwrap(), Int(0))
+end A_VALUE_NESTED_PAST_THE_LIMIT_IS_REFUSED_AND_ONE_AT_IT_CROSSES
+
+@test
+A_SMALL_VALUE_THAT_WOULD_BE_ENORMOUS_COPIED_IS_REFUSED()
+    val doubled = "f()\n    var a = [0]\n    for i in 0..<60\n        a = [a, a]\n    a"
+
+    assert(refusal(doubled).contains("more than the whole heap it is in"))
+    assert(refusal("f()\n    val t = \"x\".repeat(100000)\n    array(0..<1000).map(i -> t)").contains("more than the whole heap"))
+
+@test
+WHAT_IS_HANDED_IN_COUNTS_AGAINST_THE_SCRIPTS_HEAP()
+    val s = restricted(1048576).unwrap()
+
+    s.eval("host.sl", "size(t) = t.length").unwrap()
+    assert_eq(s.call("size", [Text(long_text(100000))]).unwrap(), Int(100000))
+
+    val f = failed(s.call("size", [Text(long_text(4000000))]))
+
+    assert_eq(f.outcome, OutOfMemory)
+    assert(f.message.contains("run out of memory"), f.message)
+end WHAT_IS_HANDED_IN_COUNTS_AGAINST_THE_SCRIPTS_HEAP
+
+private long_text(n: usize) -> string
+    var out = str_builder()
+
+    for _ in 0..<n do out.push("x")
+
+    out.finish()
+end long_text
+
+// A list long enough that building it collects many times over: nothing half built may be taken.
+@test
+A_LONG_LIST_GOES_IN_WHOLE_WHILE_THE_HEAP_IS_COLLECTED()
+    val s = with_program("check(xs) = xs.every((x, i) -> x.name == \"item \" + string(i) && x.at[1] == i)\nmake(n) = array(0..<n).map(i -> { name: \"item \" + string(i), at: [0, i] })")
+    var items: Buf[HostValue] = buf()
+
+    for i in 0..<20000
+        items.push(record([("name", Text(s"item ${i}")), ("at", list([Int(0), Int(i)]))]))
+
+    assert_eq(s.call("check", [List(items)]).unwrap(), Bool(true))
+    assert_eq(s.call("make", [Int(20000)]).unwrap(), List(items))
+end A_LONG_LIST_GOES_IN_WHOLE_WHILE_THE_HEAP_IS_COLLECTED
+
+@test
+A_VALUE_PRINTS_AS_slate_PRINTS_IT()
+    val s = with_program("shown(v) = string(v)")
+    val v = list([Text("a\"b"), Real(1.0), Real(1.0e21), Int(-3), Bool(true), Null, record([("k", list([]))]), record([])])
+
+    assert_eq(Text(s"${v}"), s.call("shown", [v]).unwrap())
+    assert_eq(s"${Text("bare")}", "bare")
