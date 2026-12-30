@@ -173,9 +173,8 @@ runs until it calls `unwatch`, and a test that watches must unwatch: one that fo
 
 **The whole tree is watched, on macOS and on Linux**, and a directory made after the watch began is
 watched like the rest. On Linux each directory takes a watch of its own, which a system has a limited
-number of, and a directory has to be readable to be watched. Where that fails as the watch is made,
-`watch` answers `{ ok: false, error }`. Where it fails later, in a directory that has just appeared, the
-rest of the tree is still watched and the handler is told what is not, in an event with a third `kind`:
+number of, and a directory has to be readable to be watched. Where the handler has to be told that part of
+the tree is not watched, it is in an event with a third `kind`:
 
 ```slate
 watch("src", e ->
@@ -185,7 +184,23 @@ watch("src", e ->
         rebuild())
 ```
 
-`error` says what to do about it. At the limit on watched directories it is:
+**A directory in the tree that may not be read is left out, and the rest is watched** — a database's
+volume that belongs to another user, for example. `watch` answers `ok: true`, and the handler hears one
+such event after it has, naming the directories left out, the first three of them and then how many more:
+
+```text
+some of src is not being watched, and changes there will not be heard: data/pg may not be read --
+give this user permission to read it, and it will be watched
+```
+
+One that appears later, or stops being readable, is named in an event of its own when the watch finds it
+so. A directory is named once. One that is made readable is watched from then on, and what it holds is
+heard as new.
+
+**At the limit on watched directories** `watch` answers `{ ok: false, error }` where the limit is met as
+the watch is made, and so it does where the directory given may not itself be read. Where the limit is met
+later, in a directory that has just appeared, the rest of the tree is still watched and the handler is told
+once:
 
 ```text
 some of src is not being watched, and changes there will not be heard: the limit on watched
@@ -193,7 +208,9 @@ directories has been reached -- raise it with `sudo sysctl fs.inotify.max_user_w
 start the program again
 ```
 
-`path` is `null` in such an event, and each kind of failure is told of once.
+`path` is `null` in every event of this kind, and `error` says what to do. On macOS one watcher covers the
+whole tree, so there is no such event, and a change in a directory that may not be read usually goes
+unheard.
 
 **A watched directory that is itself removed or renamed is heard as a `"rename"` of its own name.** On
 Linux that is the end of the watch: an `"error"` event says so, and the watcher no longer keeps the

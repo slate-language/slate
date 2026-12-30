@@ -193,10 +193,12 @@ dimmed line on stderr says which file did it.
 the edit that fixes it rather than starting the same crash again in a loop. **Ctrl-C stops both**, and
 `slate` exits with the program's status.
 
-**On Linux each directory takes a watch of its own**, and where the system has none left, or a directory
-may not be read, a line on stderr says which of the two it was and what to do. A project that cannot be
-watched whole when it starts is not run. Where the project's directory is itself removed, the program
-running is left to end, and `--watch` ends with it.
+**On Linux each directory takes a watch of its own.** A directory in the project that may not be read is
+left out, and one line on stderr names it and says what to do; the program runs, and the rest of the
+project is watched. Where the system has no watches left as `--watch` starts, or the project's own
+directory may not be read, the program is not run, and the line says why; where they run out later, the
+rest is still watched. Where the project's directory is itself removed, the program running is left to end,
+and `--watch` ends with it.
 
 ## Developing a web app
 

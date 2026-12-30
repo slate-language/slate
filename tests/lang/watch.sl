@@ -13,7 +13,7 @@
 // for the one a test wanted.
 
 import { watch, unwatch, mkdirSync, writeFileSync, appendFileSync, removeSync, renameSync, rmdirSync, readDirSync, statSync } from slate:fs
-import { pid } from slate:process
+import { pid, run } from slate:process
 
 // How long a test waits for an event before it says it never came, in milliseconds.
 //
@@ -334,6 +334,62 @@ async THREE_HUNDRED_FILES_AT_ONCE_ARE_EACH_HEARD()
     unwatch(w.id)
     assertEq(names.size, 300)
     scrub(dir)
+
+// -- a directory that may not be read ---------------------------------------------------------------
+
+// Whether each directory takes a watcher of its own here, which is what has one that may not be read to
+// tell of. FSEvents on macOS watches the tree whole.
+async watchesEachDirectory() = (await run("uname", [])).value.out.trim() != "Darwin"
+
+@test
+async A_DIRECTORY_THAT_MAY_NOT_BE_READ_DOES_NOT_STOP_THE_REST_BEING_WATCHED()
+    val dir = scratch("locked")
+
+    mkdirSync(dir + "/locked")
+    await run("chmod", ["0", dir + "/locked"])
+
+    // **An administrator may read anything**, so there is nothing to refuse one.
+    if readDirSync(dir + "/locked").ok
+        scrub(dir)
+        skip("an administrator may read every directory")
+
+    val w = await listening(dir)
+
+    writeFileSync(dir + "/beside.txt", "one")
+
+    val came = await heardOf(w, e -> e.path == "beside.txt")
+
+    unwatch(w.id)
+    await run("chmod", ["700", dir + "/locked"])
+    scrub(dir)
+
+    assert(came, "nothing was heard about beside.txt")
+
+    val told = w.heard.filter(e -> e.kind == "error")
+
+    if await watchesEachDirectory()
+        assertEq(told, [{ path: null, kind: "error",
+            error: "some of " + dir + " is not being watched, and changes there will not be heard: locked may not be read -- give this user permission to read it, and it will be watched" }])
+    else
+        assertEq(told, [])
+
+@test
+async A_DIRECTORY_THAT_MAY_NOT_ITSELF_BE_READ_IS_AN_ERROR_RESULT_WHERE_IT_IS_WATCHED_BY_ITSELF()
+    if !await watchesEachDirectory() then skip("FSEvents watches a directory this program may not read")
+
+    val dir = scratch("refused")
+
+    await run("chmod", ["0", dir])
+
+    if readDirSync(dir).ok
+        scrub(dir)
+        skip("an administrator may read every directory")
+
+    val r = watch(dir, e -> e)
+
+    await run("chmod", ["700", dir])
+    scrub(dir)
+    assertEq(r, { ok: false, error: "cannot watch " + dir + ": it may not be read -- give this user permission to read it, then start the program again" })
 
 // -- stopping -------------------------------------------------------------------------------------
 

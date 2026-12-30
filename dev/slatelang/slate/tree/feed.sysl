@@ -4,6 +4,8 @@ import sh.sysl.kairos.uv
 import sh.sysl.libuv
 import sh.sysl.libuv.Handle
 import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+import sysl.text.str_builder
 import sysl.{os, MacOS}
 
 // The changes under a directory, one at a time, on macOS and on Linux: what `watch` in `slate:fs`
@@ -64,6 +66,9 @@ struct DirectoryFeed
 
     // The failures already told of. The same one is met again at every directory it stops.
     private told: Buf[i32]
+
+    // The directories already told of as ones that may not be read, as `unwatched` names them.
+    private named: Set[string]
 
     private push(*self, n: TreeNews)
         self.queue.push(n)
@@ -127,7 +132,8 @@ open_tree(io: &uv.Uv, dir: string, per_directory: bool = os() != MacOS) -> Resul
 
     // uv_timer_init only records the handle on the loop; it has no failure to answer.
     val again = libuv.timer(lp).expect("a timer on an initialised loop")
-    var d: &DirectoryFeed = DirectoryFeed(dir, None, again, buf(), 0, None, false, 0, false, buf())
+    var d: &DirectoryFeed = DirectoryFeed(dir, None, again, buf(), 0, None, false, 0, false, buf(),
+        set())
 
     // **Weak**, or the tree and the feed would hold each other for ever.
     val held: weak DirectoryFeed = d
@@ -135,8 +141,14 @@ open_tree(io: &uv.Uv, dir: string, per_directory: bool = os() != MacOS) -> Resul
     libuv.watch_tree(dir, (r) -> held.get() match
         Some(it) -> tree_said(it, r)
         None -> (), lp) match
-        Err(e) -> return Err(unwatched_because(e))
-        Ok(t) -> d.tree = Some(t)
+        Err(e) -> return Err(refused_because(e))
+        Ok(t) ->
+            d.tree = Some(t)
+
+            // **Queued, so the program hears of it on a later turn**, like everything else a tree says.
+            val left = newly_unreadable(d, t)
+
+            if !left.is_empty() then d.push(Partly(left_out_sentence(dir, left)))
 
     Ok(PerDirectory(d))
 end open_tree
@@ -184,12 +196,49 @@ private tree_said(d: &DirectoryFeed, r: Result[libuv.TreeChange, libuv.Error])
             d.push(Gone(gone_sentence(d.dir)))
 
         Err(e) ->
+            if is_denied(e) && d.tree.is_some()
+                val left = newly_unreadable(d, d.tree.unwrap())
+
+                if !left.is_empty()
+                    d.push(Partly(left_out_sentence(d.dir, left)))
+                    return
+
+                // One already told of, met again.
+                if d.named.len() > 0 then return
+
             for code in d.told
                 if code == e.code then return
 
             d.told.push(e.code)
             d.push(Partly(partly_sentence(d.dir, e)))
 end tree_said
+
+// The directories that may not be read and have not been told of, which are told of from here on.
+//
+// **`unwatched` also lists a directory the system had no watch left for**, and one that has gone since, so
+// each is tried: the sentence is about permission alone.
+private newly_unreadable(d: &DirectoryFeed, t: &libuv.TreeWatch) -> Buf[string]
+    val left: Buf[string] = buf()
+
+    for rel in t.unwatched()
+        if !d.named.contains(rel) && may_not_be_read(if rel == "." then t.path() else s"${t.path()}/${rel}")
+            d.named.add(rel)
+            left.push(rel)
+
+    left
+end newly_unreadable
+
+// Whether this process is refused what a directory holds: its names, or what they are the names of.
+private may_not_be_read(dir: string) -> bool
+    val refused = libuv.scandir_sync(dir) match
+        Err(e) -> Some(e)
+        Ok(_) -> libuv.access_sync(dir, libuv.X_OK).err()
+
+    refused match
+        Some(e) -> is_denied(e)
+        None -> false
+
+private is_denied(e: libuv.Error) -> bool = e.code == libuv.EACCES || e.code == libuv.EPERM
 
 // Compare the whole tree with its snapshot once the burst has had time to end.
 private look_again(d: &DirectoryFeed)
@@ -210,17 +259,47 @@ end look_again
 
 // -- the sentences --------------------------------------------------------------------------------
 
-partly_sentence(dir: string, e: libuv.Error) -> string =
-    s"some of ${dir} is not being watched, and changes there will not be heard: ${unwatched_because(e)}"
+partly_sentence(dir: string, e: libuv.Error) -> string = partly(dir, unwatched_because(e))
+
+private partly(dir: string, why: string) -> string =
+    s"some of ${dir} is not being watched, and changes there will not be heard: ${why}"
+
+// How many directories a sentence names before it counts the rest.
+private val MostNamed: usize = 3
+
+// The directories in `names`, of which there is at least one, may not be read. They are relative to
+// `dir`, and `"."` is `dir` itself.
+//
+// **Nothing has to be started again**: a directory left out is tried again when its permissions change.
+left_out_sentence(dir: string, names: Buf[string]) -> string
+    val n = names.len()
+    val shown = if n > MostNamed then MostNamed else n
+    var list = str_builder()
+
+    for i in 0..<shown
+        if i > 0 then list.push(if i + 1 == n then " and " else ", ")
+
+        list.push(if names[i] == "." then dir else names[i])
+
+    if n > shown then list.push(s" and ${n - shown} more")
+
+    val it = if n == 1 then "it, and it" else "them, and they"
+
+    partly(dir, s"${list.finish()} may not be read -- give this user permission to read ${it} will be watched")
+end left_out_sentence
 
 gone_sentence(dir: string) -> string =
     s"${dir} has gone, and nothing more will be heard from it -- watch it again once it is back"
+
+// Why a tree is not watched at all. What may not be read is then the watched directory itself, one under
+// it being left out.
+refused_because(e: libuv.Error) -> string = if is_denied(e) then RootNotReadable else unwatched_because(e)
 
 // Why a directory could not be watched, and what to do about it where there is something to do.
 unwatched_because(e: libuv.Error) -> string
     if e.code == libuv.ENOSPC then return NoWatchesLeft
     if e.code == libuv.EMFILE then return NoWatchersLeft
-    if e.code == libuv.EACCES then return NotReadable
+    if is_denied(e) then return NotReadable
 
     s"${e}"
 
@@ -232,6 +311,9 @@ val NoWatchersLeft: string =
 
 val NotReadable: string =
     "a directory in it may not be read -- give this user permission to read it, then start the program again"
+
+val RootNotReadable: string =
+    "it may not be read -- give this user permission to read it, then start the program again"
 
 private last_name(p: string) -> string
     val parts = p.split("/")

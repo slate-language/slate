@@ -7,11 +7,13 @@ import sysl.text.{Search, replace_all}
 import sysl.{os, MacOS}
 import sysl.buf.{Buf, buf}
 import sysl.container.set
+import sysl.testing.skip
 import sysl.time.{Duration, millis}
 import sh.sysl.kairos
 import sh.sysl.kairos.uv
-import dev.slatelang.slate.tree.{NoWatchersLeft, NoWatchesLeft, NotReadable, TreeFeed, TreeNews, close_tree,
-                                 gone_sentence, next_news, open_tree, partly_sentence, unwatched_because}
+import dev.slatelang.slate.tree.{NoWatchersLeft, NoWatchesLeft, NotReadable, RootNotReadable, TreeFeed, TreeNews, close_tree,
+                                 gone_sentence, left_out_sentence, next_news, open_tree, partly_sentence,
+                                 refused_because, unwatched_because}
 
 // `watch` and `unwatch` in `slate:fs`, where only the interpreter can be asked.
 //
@@ -79,15 +81,22 @@ both_hosts_say_the_same_thing_of_a_tree_that_is_not_all_watched()
     assert(js.contains(NoWatchesLeft))
     assert(js.contains(NoWatchersLeft))
     assert(js.contains(NotReadable))
+    assert(js.contains(RootNotReadable))
 
     val why = unwatched_because(libuv.Error(libuv.ENOSPC))
 
     assert_eq(why, NoWatchesLeft)
     assert_eq(partly_sentence("src", libuv.Error(libuv.EMFILE)),
         s"some of src is not being watched, and changes there will not be heard: ${NoWatchersLeft}")
-    assert(js.contains("\"some of \" + this.dir + \" is not being watched, and changes there will not be heard: \""))
+    assert(js.contains("\"some of \" + dir + \" is not being watched, and changes there will not be heard: \""))
     assert_eq(gone_sentence("src"), "src has gone, and nothing more will be heard from it -- watch it again once it is back")
     assert(js.contains("this.dir + \" has gone, and nothing more will be heard from it -- watch it again once it is back\""))
+
+    // Both codes the system refuses a reader with, and the watched directory apart from one under it.
+    assert_eq(unwatched_because(libuv.Error(libuv.EPERM)), NotReadable)
+    assert_eq(refused_because(libuv.Error(libuv.EACCES)), RootNotReadable)
+    assert_eq(refused_because(libuv.Error(libuv.EPERM)), RootNotReadable)
+    assert_eq(refused_because(libuv.Error(libuv.EMFILE)), NoWatchersLeft)
 
     // Anything else is the system's own words.
     assert_eq(unwatched_because(libuv.Error(libuv.ENOENT)), s"${libuv.Error(libuv.ENOENT)}")
@@ -119,8 +128,9 @@ private struct Watched
 // How long a test waits for one thing to be heard.
 private val HeardWithin: Duration = millis(30000)
 
-private watched_by_directory() -> Watched
-    val dir = libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap()
+private watched_by_directory() -> Watched = by_directory(libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap())
+
+private by_directory(dir: string) -> Watched
     val io = uv.uv()
 
     Watched(dir, kairos.event_loop(io), open_tree(io, dir, true).unwrap())
@@ -179,36 +189,6 @@ A_WATCHED_DIRECTORY_THAT_GOES_SAYS_SO_LAST()
         Gone(why) -> why == gone_sentence(w.dir)
         _ -> false)
 
-    finish(w)
-
-@test
-A_DIRECTORY_THAT_MAY_NOT_BE_READ_IS_TOLD_OF_AND_THE_REST_IS_STILL_WATCHED()
-    val w = watched_by_directory()
-    val locked = s"${w.dir}/locked"
-
-    libuv.mkdir_sync(locked).unwrap()
-    libuv.chmod_sync(locked, 0).unwrap()
-
-    // **An administrator may read anything**, so there is nothing here to refuse one.
-    if libuv.scandir_sync(locked).is_ok()
-        finish(w)
-        return
-
-    heard_first(w, (n) -> n match
-        Partly(why) -> why == partly_sentence(w.dir, libuv.Error(libuv.EACCES))
-        _ -> false)
-
-    write_text(s"${w.dir}/open.txt", "one").unwrap()
-    heard_first(w, (n) -> named(n, "open.txt", true))
-
-    // The same directory is there from the start for a second watch, which is refused outright.
-    open_tree(uv.uv(), w.dir, true) match
-        Ok(f) ->
-            close_tree(f)
-            assert(false, "a tree that could not be read was watched")
-        Err(why) -> assert_eq(why, NotReadable)
-
-    libuv.chmod_sync(locked, 448).unwrap()
     finish(w)
 
 // How many files are more than Linux's queue holds the events of: each is a name made and a name
@@ -277,37 +257,328 @@ more_changes_at_once_than_the_kernel_queues_are_all_heard_under_node()
     scrub(dir)
     assert_eq(said.trim(), "all")
 
-// Run on each host: a directory that may not be read appears, then the watched one goes. The program
-// has nothing else to wait for, so its ending is the watcher having let it go.
-private val PartlyProgram: string =
-    "import { spawn } from slate:process\n" +
+// -- directories that may not be read --------------------------------------------------------------
+
+private val Shut: i32 = 0
+private val Listable: i32 = 256
+private val Open: i32 = 448
+
+// **An administrator may read anything**, so there is nothing to refuse one and the test is reported as
+// skipped. The owner of a directory this process has just made is who it is running as.
+private needs_refusing()
+    val dir = libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap()
+    val owner = libuv.stat_sync(dir).unwrap().uid
+
+    scrub(dir)
+
+    if owner == 0 then skip("an administrator may read every directory")
+
+private allow(dir: string, name: string, mode: i32) = libuv.chmod_sync(s"${dir}/${name}", mode).unwrap()
+
+// A directory holding each of `names`, a path at most three deep, with `inside.txt` in it and its
+// permissions taken away.
+private with_shut(names: []const string) -> string
+    val dir = libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap()
+
+    for name in names
+        var at = dir
+
+        for part in name.split("/")
+            at = s"${at}/${part}"
+
+            if libuv.stat_sync(at).is_err() then libuv.mkdir_sync(at).unwrap()
+
+        write_text(s"${at}/inside.txt", "one").unwrap()
+
+    for name in names do allow(dir, name, Shut)
+
+    dir
+end with_shut
+
+// Give `names` their permissions back where they are still there, and `dir` with them.
+private give_back(dir: string, names: []const string)
+    for name in names
+        val at = s"${dir}/${name}"
+
+        if libuv.stat_sync(at).is_ok() then libuv.chmod_sync(at, Open).unwrap()
+
+    if libuv.stat_sync(dir).is_ok() then scrub(dir)
+
+// `heard_first`, where a word about part of the tree in the meantime is one too many.
+private heard_quietly(w: Watched, wanted: &Fn(TreeNews) -> bool) -> TreeNews =
+    heard_first(w, (n) -> n match
+        Partly(why) ->
+            assert(false, s"told again: ${why}")
+            false
+        _ -> wanted(n))
+
+// What the very first thing the tree says is, where that is about part of it.
+private told_first(w: Watched) -> string = heard_first(w, (n) -> true) match
+    Partly(why) -> why
+    Heard(name, _) -> s"heard ${name.unwrap_or("something")}"
+    Gone(why) -> why
+
+private left_out(dir: string, what: string, them: string) -> string =
+    s"some of ${dir} is not being watched, and changes there will not be heard: ${what} may not be read -- give this user permission to read ${them} will be watched"
+
+private list_of(names: []const string) -> Buf[string]
+    val out: Buf[string] = buf()
+
+    for name in names do out.push(name)
+
+    out
+
+@test
+THE_DIRECTORIES_LEFT_OUT_ARE_NAMED_UP_TO_THREE_AND_THEN_COUNTED()
+    assert_eq(left_out_sentence("src", list_of(["db"])), left_out("src", "db", "it, and it"))
+    assert_eq(left_out_sentence("src", list_of(["a", "b"])), left_out("src", "a and b", "them, and they"))
+    assert_eq(left_out_sentence("src", list_of(["a", "b", "c"])), left_out("src", "a, b and c", "them, and they"))
+    assert_eq(left_out_sentence("src", list_of(["a", "b", "c", "d"])), left_out("src", "a, b, c and 1 more", "them, and they"))
+    assert_eq(left_out_sentence("src", list_of(["a", "b", "c", "d", "e"])), left_out("src", "a, b, c and 2 more", "them, and they"))
+
+    // The watched directory itself goes by the name the program gave it.
+    assert_eq(left_out_sentence("src", list_of(["."])), left_out("src", "src", "it, and it"))
+
+@test
+A_TREE_WITH_AN_UNREADABLE_DIRECTORY_IN_IT_IS_WATCHED_AND_SAYS_SO_ONCE()
+    needs_refusing()
+
+    val dir = with_shut(["locked"])
+    val w = by_directory(dir)
+
+    assert_eq(told_first(w), left_out(dir, "locked", "it, and it"))
+
+    write_text(s"${dir}/open.txt", "one").unwrap()
+    heard_quietly(w, (n) -> named(n, "open.txt", true))
+
+    // Something happening to it while it still may not be read is nothing new.
+    allow(dir, "locked", 8)
+    allow(dir, "locked", Shut)
+    write_text(s"${dir}/more.txt", "one").unwrap()
+    heard_quietly(w, (n) -> named(n, "more.txt", true))
+
+    allow(dir, "locked", Open)
+    heard_quietly(w, (n) -> named(n, "locked/inside.txt", true))
+    write_text(s"${dir}/locked/later.txt", "one").unwrap()
+    heard_quietly(w, (n) -> named(n, "locked/later.txt", true))
+
+    finish(w)
+
+@test
+FOUR_UNREADABLE_DIRECTORIES_ARE_ONE_SENTENCE_NAMING_THREE()
+    needs_refusing()
+
+    val names: [4]string = ["d", "b", "c", "a"]
+    val dir = with_shut(names)
+    val w = by_directory(dir)
+
+    assert_eq(told_first(w), left_out(dir, "a, b, c and 1 more", "them, and they"))
+
+    write_text(s"${dir}/open.txt", "one").unwrap()
+    heard_quietly(w, (n) -> named(n, "open.txt", true))
+
+    for name in names do allow(dir, name, Open)
+    finish(w)
+
+@test
+AN_UNREADABLE_DIRECTORY_FURTHER_DOWN_IS_NAMED_FROM_THE_ROOT_AND_WHAT_IS_BESIDE_IT_IS_WATCHED()
+    needs_refusing()
+
+    val dir = with_shut(["var/lib/data"])
+    val w = by_directory(dir)
+
+    assert_eq(told_first(w), left_out(dir, "var/lib/data", "it, and it"))
+
+    write_text(s"${dir}/var/lib/open.txt", "one").unwrap()
+    heard_quietly(w, (n) -> named(n, "var/lib/open.txt", true))
+
+    allow(dir, "var/lib/data", Open)
+    finish(w)
+
+@test
+A_DIRECTORY_THAT_CAN_BE_LISTED_AND_NOT_ENTERED_IS_LEFT_OUT_TOO()
+    needs_refusing()
+
+    val dir = with_shut(["locked"])
+
+    allow(dir, "locked", Listable)
+
+    val w = by_directory(dir)
+
+    assert_eq(told_first(w), left_out(dir, "locked", "it, and it"))
+
+    allow(dir, "locked", Open)
+    finish(w)
+
+@test
+A_TREE_CLOSED_BEFORE_IT_SAYS_WHAT_IS_LEFT_OUT_SAYS_NOTHING()
+    needs_refusing()
+
+    val dir = with_shut(["locked"])
+    val w = by_directory(dir)
+
+    close_tree(w.feed)
+    assert(w.lp.block_on(next_news(w.feed)).expect("the loop ran").unwrap_err() == libuv.Error(libuv.ECANCELED))
+
+    allow(dir, "locked", Open)
+    finish(w)
+
+@test
+A_DIRECTORY_THAT_MAY_NOT_BE_READ_LATER_IS_NAMED_AND_EACH_IS_NAMED_ONCE()
+    needs_refusing()
+
+    val dir = with_shut(["first"])
+    val w = by_directory(dir)
+
+    assert_eq(told_first(w), left_out(dir, "first", "it, and it"))
+
+    libuv.mkdir_sync(s"${dir}/second", Shut).unwrap()
+    heard_first(w, (n) -> n match
+        Partly(why) ->
+            assert_eq(why, left_out(dir, "second", "it, and it"))
+            true
+        _ -> false)
+
+    // Looked at again, which is met with the same refusal.
+    allow(dir, "second", 8)
+    allow(dir, "second", Shut)
+    write_text(s"${dir}/open.txt", "one").unwrap()
+    heard_quietly(w, (n) -> named(n, "open.txt", true))
+
+    libuv.mkdir_sync(s"${dir}/third", Shut).unwrap()
+    heard_first(w, (n) -> n match
+        Partly(why) ->
+            assert_eq(why, left_out(dir, "third", "it, and it"))
+            true
+        _ -> false)
+
+    val names: [3]string = ["first", "second", "third"]
+
+    for name in names do allow(dir, name, Open)
+    finish(w)
+
+@test
+A_WATCHED_DIRECTORY_THAT_MAY_NOT_ITSELF_BE_READ_IS_REFUSED()
+    needs_refusing()
+
+    val dir = libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap()
+
+    libuv.chmod_sync(dir, Shut).unwrap()
+
+    val opened = open_tree(uv.uv(), dir, true)
+
+    libuv.chmod_sync(dir, Open).unwrap()
+    scrub(dir)
+
+    opened match
+        Ok(f) ->
+            close_tree(f)
+            assert(false, "a directory that could not be read was watched")
+        Err(why) -> assert_eq(why, RootNotReadable)
+
+// -- what a program is told, on each host ----------------------------------------------------------
+
+// What `text` prints on each host that watches a directory at a time here, `<dir>` being a directory in
+// which `names` may not be read. **node is told it is on Linux**, so that its half runs on macOS as well;
+// the interpreter's `watch` is asked for FSEvents there and is left to the tests above.
+private on_each_host(names: []const string, text: string, expected: &Fn(string) -> string)
+    needs_refusing()
+
+    for host in 0..<2
+        if host == 1 || os() != MacOS
+            val dir = with_shut(names)
+            val program = WatchImport + "import { spawn } from slate:process\n" + replace_all(text, "<dir>", dir)
+            val said = if host == 0 then out(program) else node_said_on_linux(program)
+
+            give_back(dir, names)
+            assert_eq(said.trim(), expected(dir))
+end on_each_host
+
+// `node_said`, with node's `fs.watch` its own and the runtime asked for the source it uses on Linux.
+private node_said_on_linux(text: string) -> string
+    val src = probe_path("js-probe-tree")
+    val out_js = src + ".js"
+
+    write_text(src, text).unwrap()
+    assert_eq(cli_status(["slate", "js", src, "-o", out_js]), 0)
+
+    val driver = s"require(\"fs\"); Object.defineProperty(process, \"platform\", { value: \"linux\" }); require(\"./${out_js}\")"
+    val ran = capture("node", ["-e", driver], "", [], true, 120000)
+
+    _ = remove_file(src)
+    _ = remove_file(out_js)
+
+    ran match
+        Err(e) -> s"node could not be started: ${e}"
+        Ok(o) -> if o.status.ok() then o.text.trim() else o.err.unwrap_or("").trim()
+end node_said_on_linux
+
+// Told once and after `watch` has answered; then a change beside the directory; then, once it may be
+// read, what is in it.
+private val LeftOutProgram: string =
+    "var answered = false\n" +
+    "var step = 0\n" +
+    "var w = null\n" +
+    "heard(e)\n" +
+    "    if e.kind == \"error\"\n" +
+    "        print(answered, e.path, e.error)\n" +
+    "        writeFileSync(\"<dir>/open.txt\", \"x\")\n" +
+    "    elif step == 0 && e.path == \"open.txt\"\n" +
+    "        step = 1\n" +
+    "        print(e.path)\n" +
+    "        spawn(\"/bin/sh\", [\"-c\", \"chmod 700 <dir>/locked\"])\n" +
+    "    elif step == 1 && e.path == \"locked/inside.txt\"\n" +
+    "        step = 2\n" +
+    "        print(e.path)\n" +
+    "        unwatch(w)\n" +
+    "val r = watch(\"<dir>\", heard)\n" +
+    "print(r.ok)\n" +
+    "w = r.value\n" +
+    "answered = true\n"
+
+@test
+A_PROGRAM_IS_TOLD_ONCE_WHAT_COULD_NOT_BE_READ_AND_HEARS_THE_REST_ON_BOTH_HOSTS()
+    on_each_host(["locked"], LeftOutProgram, (dir) ->
+        s"true\ntrue null ${left_out(dir, "locked", "it, and it")}\nopen.txt\nlocked/inside.txt")
+
+// The first thing said, and the end of it.
+private val FirstProgram: string =
+    "heard(e)\n" +
+    "    print(e.path, e.kind, e.error ?? \"\")\n" +
+    "    unwatch(r.value)\n" +
+    "val r = watch(\"<dir>\", heard)\n"
+
+@test
+MORE_THAN_THREE_ARE_COUNTED_ON_BOTH_HOSTS()
+    on_each_host(["d", "b", "c", "var/a"], FirstProgram, (dir) ->
+        s"null error ${left_out(dir, "b, c, d and 1 more", "them, and they")}")
+
+@test
+A_PROGRAM_THAT_STOPS_ITS_WATCH_AT_ONCE_IS_TOLD_NOTHING_ON_BOTH_HOSTS()
+    on_each_host(["locked"],
+        "val r = watch(\"<dir>\", e -> print(\"heard\", e.kind))\n" +
+            "unwatch(r.value)\n" +
+            "setTimeout(() -> print(\"done\"), 300)\n",
+        (dir) -> "done")
+
+@test
+A_PROGRAM_IS_REFUSED_A_DIRECTORY_IT_MAY_NOT_READ_ON_BOTH_HOSTS()
+    on_each_host(["locked"], "print(watch(\"<dir>/locked\", e -> e).error)\n",
+        (dir) -> s"cannot watch ${dir}/locked: ${RootNotReadable}")
+
+// A directory that may not be read appears beside one that was there from the start, then the watched one
+// goes. The program has nothing else to wait for, so its ending is the watcher having let it go.
+private val LaterProgram: string =
+    "var told = 0\n" +
     "heard(e)\n" +
     "    if e.kind != \"error\" then return\n" +
+    "    told = told + 1\n" +
     "    print(e.path, e.error)\n" +
-    "    spawn(\"/bin/sh\", [\"-c\", \"chmod 700 <dir>/locked; rm -r <dir>\"])\n" +
-    "print(watch(\"<dir>\", heard).ok)\n" +
-    "spawn(\"/bin/sh\", [\"-c\", \"mkdir -m 0 <dir>/locked\"])\n"
+    "    if told == 1 then spawn(\"/bin/sh\", [\"-c\", \"mkdir -m 0 <dir>/later\"])\n" +
+    "    if told == 2 then spawn(\"/bin/sh\", [\"-c\", \"chmod 700 <dir>/later <dir>/locked; rm -r <dir>\"])\n" +
+    "print(watch(\"<dir>\", heard).ok)\n"
 
 @test
 A_PROGRAM_IS_TOLD_WHAT_IS_NOT_WATCHED_ON_BOTH_HOSTS()
-    if os() == MacOS then return
-
-    for host in 0..<2
-        val dir = libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap()
-        val locked = s"${dir}/none"
-
-        // **An administrator may read anything**, so there is nothing here to refuse one.
-        libuv.mkdir_sync(locked, 0).unwrap()
-
-        val refused = libuv.scandir_sync(locked).is_err()
-
-        libuv.rmdir_sync(locked).unwrap()
-
-        if !refused
-            scrub(dir)
-            return
-
-        val text = WatchImport + replace_all(PartlyProgram, "<dir>", dir)
-        val said = if host == 0 then out(text) else node_said(text)
-
-        assert_eq(said.trim(), s"true\nnull ${partly_sentence(dir, libuv.Error(libuv.EACCES))}\nnull ${gone_sentence(dir)}")
+    on_each_host(["locked"], LaterProgram, (dir) ->
+        s"true\nnull ${left_out(dir, "locked", "it, and it")}\nnull ${left_out(dir, "later", "it, and it")}\nnull ${gone_sentence(dir)}")

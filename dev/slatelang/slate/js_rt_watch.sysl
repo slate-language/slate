@@ -27,6 +27,11 @@ js_runtime_watch() -> string = raw"""
         const watchers = new Map()
         let nextWatcher = 0n
 
+        const treeGone = (e) => e.code === "ENOENT" || e.code === "ENOTDIR"
+
+        // The directory is there, and this process may not read it.
+        const treeDenied = (e) => e.code === "EACCES" || e.code === "EPERM"
+
         // The sentences of `tree/feed.sysl`, word for word; `tests_fs_watch.sysl` checks.
         const unwatchedBecause = (e) => {
             if (e.code === "ENOSPC")
@@ -35,13 +40,39 @@ js_runtime_watch() -> string = raw"""
             if (e.code === "EMFILE")
                 return "the limit on watchers or on open files has been reached -- raise it with `sudo sysctl fs.inotify.max_user_instances=512` or `ulimit -n 4096`, then start the program again"
 
-            if (e.code === "EACCES")
+            if (treeDenied(e))
                 return "a directory in it may not be read -- give this user permission to read it, then start the program again"
 
             return uvText(e)
         }
 
-        const treeGone = (e) => e.code === "ENOENT" || e.code === "ENOTDIR"
+        // Why a tree is not watched at all.
+        const refusedBecause = (e) => treeDenied(e)
+            ? "it may not be read -- give this user permission to read it, then start the program again"
+            : unwatchedBecause(e)
+
+        const partlySentence = (dir, why) =>
+            "some of " + dir + " is not being watched, and changes there will not be heard: " + why
+
+        // How many directories a sentence names before it counts the rest.
+        const MOST_NAMED = 3
+
+        const leftOutSentence = (dir, names) => {
+            const n = names.length
+            const shown = Math.min(n, MOST_NAMED)
+            let list = ""
+
+            for (let i = 0; i < shown; i++) {
+                if (i > 0) list += i + 1 === n ? " and " : ", "
+
+                list += names[i] === "." ? dir : names[i]
+            }
+
+            if (n > shown) list += " and " + (n - shown) + " more"
+
+            return partlySentence(dir, list + " may not be read -- give this user permission to read " +
+                (n === 1 ? "it, and it" : "them, and they") + " will be watched")
+        }
 
         // How many changes make a burst, after which the tree is looked at again in case the kernel's
         // queue of events overflowed, and how long the burst is given to end. `tree/feed.sysl`'s.
@@ -63,28 +94,44 @@ js_runtime_watch() -> string = raw"""
                 this.closed = false
                 this.lost = false
                 this.starting = true
-                this.failure = null
+                this.complaint = null
                 this.told = new Set()
+                this.named = new Set()
                 this.pending = []
                 this.burst = 0
                 this.looking = null
+                this.telling = null
                 this.top = this.nodeOf(fs.lstatSync(this.root, { bigint: true }))
 
                 this.visit(this.top, "", false)
                 this.starting = false
                 this.pending = []
 
-                if (this.failure !== null || !this.top.complete) {
+                // Incomplete with no complaint is a directory that went while it was being read.
+                if (this.complaint !== null || !this.top.complete) {
                     this.close()
 
-                    throw this.failure ?? Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" })
+                    throw this.complaint ?? Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" })
+                }
+
+                // **On a later turn, and never inside the call to `watch`**, which has no id to answer yet.
+                const left = this.newlyUnreadable()
+
+                if (left.length > 0) {
+                    this.pending.push({ partly: leftOutSentence(dir, left) })
+                    this.telling = $.host.setTimeout(() => {
+                        this.telling = null
+                        this.deliver()
+                    }, 0)
                 }
             }
 
             // A name in the snapshot. `complete` is whether a directory is both watched and listed.
+            // `leftOut` is whether it could not be read when the tree first was and has not been
+            // watched since: `unwatched` lists it, and nothing is complained of it.
             nodeOf(st) {
                 return { isDir: st.isDirectory(), object: st.dev + ":" + st.ino, stamp: this.stampOf(st),
-                    kids: new Map(), watcher: null, complete: false }
+                    kids: new Map(), watcher: null, complete: false, leftOut: false }
             }
 
             stampOf(st) {
@@ -106,6 +153,55 @@ js_runtime_watch() -> string = raw"""
                 this.unwatchUnder(this.top)
 
                 if (this.looking !== null) $.host.clearTimeout(this.looking)
+                if (this.telling !== null) $.host.clearTimeout(this.telling)
+            }
+
+            // The directories in the tree that are not being watched, relative to it and sorted by their
+            // bytes. One whose parent is itself not watched is not listed; "." is the tree's own.
+            unwatched() {
+                const out = []
+
+                if (this.closed || this.lost) return out
+
+                if (!this.top.complete) out.push(".")
+
+                this.addUnwatched(this.top, "", out)
+
+                return out.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+            }
+
+            addUnwatched(node, rel, out) {
+                for (const [name, kid] of node.kids)
+                    if (kid.isDir) {
+                        const at = this.joined(rel, name)
+
+                        if (node.complete && !kid.complete) out.push(at)
+
+                        this.addUnwatched(kid, at, out)
+                    }
+            }
+
+            // The directories that may not be read and have not been told of, which are told of from here
+            // on. `unwatched` also lists those the system had no watch left for, so each is tried.
+            newlyUnreadable() {
+                const left = this.unwatched().filter((rel) =>
+                    !this.named.has(rel) && this.mayNotBeRead(this.absolute(rel === "." ? "" : rel)))
+
+                for (const rel of left) this.named.add(rel)
+
+                return left
+            }
+
+            // Whether this process is refused what a directory holds: its names, or what they name.
+            mayNotBeRead(dir) {
+                try {
+                    this.fs.readdirSync(dir)
+                    this.fs.accessSync(dir, this.fs.constants.X_OK)
+                } catch (e) {
+                    return treeDenied(e)
+                }
+
+                return false
             }
 
             unwatchUnder(node) {
@@ -184,7 +280,7 @@ js_runtime_watch() -> string = raw"""
                 try {
                     st = this.fs.lstatSync(this.absolute(rel), { bigint: true })
                 } catch (e) {
-                    if (!treeGone(e)) this.complain(e)
+                    if (!treeGone(e)) this.fellShort(parent, dir, e)
                     else if (known !== undefined) {
                         parent.kids.delete(name)
                         this.retire(known, rel)
@@ -227,7 +323,7 @@ js_runtime_watch() -> string = raw"""
 
             // Watch a directory if it needs a watcher, and only then compare its entries.
             visit(node, rel, rewatch) {
-                if (this.starting && this.failure !== null) return
+                if (this.starting && this.complaint !== null) return
 
                 node.complete = true
 
@@ -251,9 +347,7 @@ js_runtime_watch() -> string = raw"""
 
                         node.watcher = w
                     } catch (e) {
-                        node.complete = false
-
-                        if (!treeGone(e)) this.complain(e)
+                        this.fellShort(node, rel, e)
                     }
 
                     if (old !== null) old.close()
@@ -264,16 +358,29 @@ js_runtime_watch() -> string = raw"""
                 try {
                     names = this.fs.readdirSync(this.absolute(rel))
                 } catch (e) {
-                    node.complete = false
-
-                    // One that has gone is its parent's to report.
-                    if (!treeGone(e)) this.complain(e)
-
-                    return
+                    return this.fellShort(node, rel, e)
                 }
 
                 for (const name of new Set([...node.kids.keys(), ...names]))
                     this.lookAt(node, rel, name, rewatch ? "rewatch" : "compare")
+
+                if (node.complete) node.leftOut = false
+            }
+
+            // The directory `rel` could not be watched, listed, or have a name in it looked at.
+            fellShort(node, rel, e) {
+                node.complete = false
+
+                // One that has gone is its parent's to report.
+                if (treeGone(e)) return
+
+                if (rel !== "" && treeDenied(e)) {
+                    if (this.starting) node.leftOut = true
+
+                    if (node.leftOut) return
+                }
+
+                this.complain(e)
             }
 
             // Everything under a name that has gone, then the name.
@@ -293,13 +400,30 @@ js_runtime_watch() -> string = raw"""
                 if (!this.starting) this.pending.push({ kind, path: rel })
             }
 
-            // The same failure is met again at every directory it stops, and is told of once.
+            // The same failure is met again at every directory it stops, and is passed on once an event.
             complain(e) {
-                if (this.starting) this.failure ??= e
-                else if (!this.told.has(e.code)) {
-                    this.told.add(e.code)
-                    this.pending.push({ failed: e })
+                if (this.complaint !== null && (this.starting || this.complaint.code === e.code)) return
+
+                this.complaint = e
+
+                if (!this.starting) this.pending.push({ failed: e })
+            }
+
+            // What is to be said of a failure, or null where it has been said: a directory that may not be
+            // read is told of once, and so is each other kind of failure.
+            whatFailed(e) {
+                if (treeDenied(e)) {
+                    const left = this.newlyUnreadable()
+
+                    if (left.length > 0) return leftOutSentence(this.dir, left)
+                    if (this.named.size > 0) return null
                 }
+
+                if (this.told.has(e.code)) return null
+
+                this.told.add(e.code)
+
+                return partlySentence(this.dir, unwatchedBecause(e))
             }
 
             // **The program is called only here**, when the snapshot is whole again, so it may stop the
@@ -308,6 +432,7 @@ js_runtime_watch() -> string = raw"""
                 const batch = this.pending
 
                 this.pending = []
+                this.complaint = null
                 this.burst += batch.length
 
                 if (this.burst >= BURST_SIZE && this.looking === null && !this.lost)
@@ -324,8 +449,11 @@ js_runtime_watch() -> string = raw"""
                 for (const n of batch) {
                     if (this.closed) return
 
-                    if (n.failed !== undefined)
-                        this.say(null, "error", "some of " + this.dir + " is not being watched, and changes there will not be heard: " + unwatchedBecause(n.failed))
+                    if (n.failed !== undefined) {
+                        const why = this.whatFailed(n.failed)
+
+                        if (why !== null) this.say(null, "error", why)
+                    } else if (n.partly !== undefined) this.say(null, "error", n.partly)
                     else if (n.gone) {
                         this.say(this.base, "rename")
 
@@ -376,7 +504,7 @@ js_runtime_watch() -> string = raw"""
                 try {
                     watchers.set(id, new DirectoryTree(fs, dir, say))
                 } catch (e) {
-                    return bad("cannot watch " + dir + ": " + unwatchedBecause(e))
+                    return bad("cannot watch " + dir + ": " + refusedBecause(e))
                 }
 
                 return ok(id)
