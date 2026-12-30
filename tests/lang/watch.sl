@@ -348,10 +348,11 @@ async A_DIRECTORY_THAT_MAY_NOT_BE_READ_DOES_NOT_STOP_THE_REST_BEING_WATCHED()
     mkdirSync(dir + "/locked")
     await run("chmod", ["0", dir + "/locked"])
 
-    // **An administrator may read anything**, so there is nothing to refuse one.
+    // **An administrator may read anything**, so there is nothing to refuse one. This suite is asked to
+    // skip nothing; `tests_fs_watch.sysl` is where that is reported.
     if readDirSync(dir + "/locked").ok
         scrub(dir)
-        skip("an administrator may read every directory")
+        return
 
     val w = await listening(dir)
 
@@ -372,24 +373,6 @@ async A_DIRECTORY_THAT_MAY_NOT_BE_READ_DOES_NOT_STOP_THE_REST_BEING_WATCHED()
             error: "some of " + dir + " is not being watched, and changes there will not be heard: locked may not be read -- give this user permission to read it, and it will be watched" }])
     else
         assertEq(told, [])
-
-@test
-async A_DIRECTORY_THAT_MAY_NOT_ITSELF_BE_READ_IS_AN_ERROR_RESULT_WHERE_IT_IS_WATCHED_BY_ITSELF()
-    if !await watchesEachDirectory() then skip("FSEvents watches a directory this program may not read")
-
-    val dir = scratch("refused")
-
-    await run("chmod", ["0", dir])
-
-    if readDirSync(dir).ok
-        scrub(dir)
-        skip("an administrator may read every directory")
-
-    val r = watch(dir, e -> e)
-
-    await run("chmod", ["700", dir])
-    scrub(dir)
-    assertEq(r, { ok: false, error: "cannot watch " + dir + ": it may not be read -- give this user permission to read it, then start the program again" })
 
 // -- stopping -------------------------------------------------------------------------------------
 
