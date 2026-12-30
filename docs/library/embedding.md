@@ -842,10 +842,11 @@ builds and runs it.
   inside a builtin's callback, a `toString`, an operator method or a generator, source nested in
   brackets or blocks, and values nested in values are each refused with a line to look at, and the
   handle goes on working. An ordinary call that calls itself stops 10,000 deep.
-- **A thread that calls slate needs 512 KiB of stack**, which is what macOS gives a secondary thread.
-  An embedded program may nest its source about 120 levels, however large the thread's stack is: a
-  bracket is one level and a block or a lambda two, and each operator in one long `a + b + …` and each
-  `elif` in one ladder is a level as well.
+- **A thread that calls slate needs 512 KiB of stack on macOS**, which is what a secondary thread is
+  given there, **and 768 KiB on Linux**, where a thread has 8 MiB unless its maker asked for less.
+  An embedded program may nest its source about 120 levels on macOS and 220 on Linux, however large
+  the thread's stack is: a bracket is one level and a block or a lambda two, and each operator in one
+  long `a + b + …` and each `elif` in one ladder is a level as well.
 - **One call at a time on a handle.** Each call enters the handle's interpreter and leaves it, so two
   threads may each drive a handle of their own, but calls on ONE handle from several threads at once
   are not allowed — serialise them in C. `slate_cancel` is the exception.

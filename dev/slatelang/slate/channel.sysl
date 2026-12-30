@@ -21,8 +21,8 @@ import sysl.text.from_utf8
 // **The seam is the `is_child` flag, which is why these functions take one.** A child's inbox and
 // this program's own are two tables of two shapes, and everything between a run of bytes and a
 // delivered message is otherwise the same code; a flag is what lets there be one copy of it, and it
-// is the reason `deliver_lines`, `take_socket` and `orphan_check` read both tables rather than
-// living beside either one.
+// is the reason `deliver_lines` and `take_socket` read both tables rather than living beside either
+// one.
 //
 // ## The format
 //
@@ -50,7 +50,7 @@ struct Channel
     inbox: Buf[u8]
 
     // Sockets taken off the channel and not yet handed to a message, exactly as a child's are.
-    socks: Buf[Value]
+    socks: Buf[Carried]
 
     // Which host the program that started this one is running on, out of the environment it was
     // given -- `""` where it said nothing, which is what a program started by something that is not
@@ -64,6 +64,17 @@ struct Channel
     // outstanding -- and the channel ending, which is what the parent going away looks like, is what
     // lets it exit. node's rule, arrived at from the same place.
     keep: usize
+
+// A socket that has arrived and whose message has not been delivered yet.
+//
+// **`at` is a place in the inbox, and the message covering it is the one the socket was sent with.** A
+// read is a run of bytes in which several messages may stand, so which of them a socket belongs to has
+// to be kept until the lines are cut.
+//
+// Not `private`: a child's slot in `spawn.sysl` queues them too.
+struct Carried
+    sock: Value
+    at: usize
 
 // The channels are now `current().channels` -- see `vm_state.sysl`.
 
@@ -135,7 +146,7 @@ mark_channels(h: *gc.Heap)
         mark_value(h, channels[i].on_message)
 
         for j in 0..<channels[i].socks.len()
-            mark_value(h, channels[i].socks[j])
+            mark_value(h, channels[i].socks[j].sock)
 
 // Read a channel until it ends, handing the bytes on as they arrive.
 //
@@ -149,8 +160,8 @@ mark_channels(h: *gc.Heap)
 // is what a reference is for.
 //
 // Not `private`: `spawn.sysl` reads a child's end of the channel with this one.
-read_channel(p: &Pipe, on_bytes: &Fn([]const u8) -> unit, on_socket: &Fn(@keeps &Socket) -> unit,
-             on_end: &Fn() -> unit)
+read_channel(p: &Pipe, on_bytes: &Fn([]const u8) -> unit,
+             on_socket: &Fn(@keeps &Socket, usize) -> unit, on_end: &Fn() -> unit)
     loop_events().spawn(channel_reads(p, run_stamp(), on_bytes, on_socket, on_end))
 
 // The task `read_channel` spawns: one read at a time, each with the handles that came with it.
@@ -158,7 +169,8 @@ read_channel(p: &Pipe, on_bytes: &Fn([]const u8) -> unit, on_socket: &Fn(@keeps 
 // **The handles come out before the bytes go in**, and there is no other place they could: a pending
 // handle is there for the length of libuv's read callback, which is where kairos takes it, and is
 // handed over beside the bytes it arrived with. Queuing it here and pairing it with a message below
-// is what makes `onMessage(value, socket)` the same call on both back ends.
+// is what makes `onMessage(value, socket)` the same call on both back ends. `on_socket` is told which
+// of the bytes about to follow is one of its message's (`carried_at`).
 //
 // **A handle that is not a socket stops the program**: nothing sends one, so it is a defect somewhere
 // rather than news about the world, and quietly closing it would leave a supervisor waiting for a
@@ -168,7 +180,7 @@ read_channel(p: &Pipe, on_bytes: &Fn([]const u8) -> unit, on_socket: &Fn(@keeps 
 // program's to ignore -- the stamp has moved, and the slot numbers it would report against are
 // someone else's by then.
 private async channel_reads(p: &Pipe, stamp: usize, on_bytes: &Fn([]const u8) -> unit,
-                            on_socket: &Fn(@keeps &Socket) -> unit, on_end: &Fn() -> unit)
+                            on_socket: &Fn(@keeps &Socket, usize) -> unit, on_end: &Fn() -> unit)
     loop
         val got = await p.read_handles()
 
@@ -183,7 +195,7 @@ private async channel_reads(p: &Pipe, stamp: usize, on_bytes: &Fn([]const u8) ->
 
         for h in m.handles
             h match
-                PassedSocket(s) -> on_socket(s)
+                PassedSocket(s) -> on_socket(s, carried_at(m.bytes.len))
                 PassedPipe(q) ->
                     q.close()
                     current().loop_fault = Some(failure(point(0), "something that is not a socket arrived on the channel"))
@@ -196,39 +208,58 @@ private async channel_reads(p: &Pipe, stamp: usize, on_bytes: &Fn([]const u8) ->
         on_bytes(m.bytes)
 end channel_reads
 
-// A socket that arrived with nothing to carry it, which nothing this program can go on doing.
+// Which byte of a read of `count` bytes belongs to the message its socket was sent with.
 //
-// **A message carries at most one socket, and the pairing is what says which.** A read that brought
-// a handle brings the bytes it was attached to with it, so a socket still queued once every whole
-// line has been delivered and nothing is left half-read is either a handle sent with no message or
-// a second one sent with a message that already had its own.
-// Not `private`: `spawn.sysl` asks it after every read on a child's channel.
-orphan_check(id: usize, is_child: bool)
-    val v = current()
-    val waiting = if is_child then v.children[id].socks.len() else v.channels[id].socks.len()
-    val partial = if is_child then v.children[id].inbox.len() else v.channels[id].inbox.len()
+// **The kernels put the edge of a read on opposite sides of a passed descriptor.** Both end a read at
+// one, so a read brings the socket of one message at most. Linux delivers whatever was sent before it in
+// the same read and stops after the bytes it was sent with (`unix(7)`, "ancillary data forms a kind of
+// barrier"), so the LAST byte is its message's. macOS stops short of it and begins the next read with
+// it, so the FIRST byte is.
+private carried_at(count: usize) -> usize
+#if linux
+    if count > 0 then count - 1 else 0
+#else
+    0
+#endif
 
-    if waiting > 0 && partial == 0
-        current().loop_fault = Some(failure(point(0), "a socket arrived on the channel with no message to carry it"))
+// A socket no message carried, which is nothing this program can go on doing.
+//
+// **A message carries at most one socket, and the pairing is what says which.** A socket sent beside a
+// blank line, or a second one sent beside a message that already had its own, belongs to nobody a
+// program can be told about -- a client waiting for an answer from a worker that was never given it.
+private orphaned(sock: Value)
+    drop_socks([Carried(sock, 0)])
+    current().loop_fault = Some(failure(point(0), "a socket arrived on the channel with no message to carry it"))
+end orphaned
 
 // Close every socket that never found a message, giving its slot back with it.
 // Not `private`: `spawn.sysl` gives up a child's queued sockets when its channel ends.
-drop_socks(held: Buf[Value])
-    for i in 0..<held.len()
-        close_socket(held[i], point(0)) match
+drop_socks(held: []const Carried)
+    for i in 0..<held.len
+        close_socket(held[i].sock, point(0)) match
             Err(_) -> ()
             Ok(_) -> ()
 
-// The socket the next message on a channel is carrying, and `Null` where it carries none.
-private take_socket(id: usize, is_child: bool) -> Value
+// Take the sockets sent with the line that has just been cut, `taken` being how many bytes of the inbox
+// went with it, and leave the others where they now stand. `Null` where the line carried none.
+private take_socket(id: usize, is_child: bool, taken: usize) -> Value
     val v = current()
     val held = if is_child then v.children[id].socks else v.channels[id].socks
 
     if held.len() == 0 then return Null
 
-    var rest: Buf[Value] = buf()
+    var mine: Value = Null
+    var rest: Buf[Carried] = buf()
 
-    for i in 1..<held.len() do rest.push(held[i])
+    for i in 0..<held.len()
+        val c = held[i]
+
+        if c.at >= taken
+            rest.push(Carried(c.sock, c.at - taken))
+        else
+            mine match
+                Null -> mine = c.sock
+                _ -> orphaned(c.sock)
 
     if is_child
         var c = v.children[id]
@@ -241,7 +272,8 @@ private take_socket(id: usize, is_child: bool) -> Value
         ch.socks = rest
         v.channels[id] = ch
 
-    held[0]
+    mine
+end take_socket
 
 // -- the child's own end --------------------------------------------------------------------------
 
@@ -287,7 +319,7 @@ do_channel(args: Args, at: Span) -> Step
     current().channels.push(Channel(true, Some(p), true, buf(), buf(), parent_host, Null, keep))
     current().own_channel = Some(id)
 
-    read_channel(p, (bytes) -> channel_bytes(id, bytes), (s) -> channel_socket(id, hold_socket(Unclaimed(s), Null)),
+    read_channel(p, (bytes) -> channel_bytes(id, bytes), (s, at) -> channel_socket(id, hold_socket(Unclaimed(s), Null), at),
                  () -> channel_end(id))
 
     // **And this program says what IT is, first thing.** The parent cannot learn it any other way:
@@ -336,10 +368,9 @@ private channel_bytes(id: usize, bytes: []const u8)
 
     v.channels[id] = ch
     deliver_lines(id, false)
-    orphan_check(id, false)
 
-// A socket off this program's own channel.
-private channel_socket(id: usize, v: Value)
+// A socket off this program's own channel, `at` being its place in the read that is about to follow.
+private channel_socket(id: usize, v: Value, at: usize)
     val cv = current()
 
     if id >= cv.channels.len() then return
@@ -348,7 +379,7 @@ private channel_socket(id: usize, v: Value)
 
     if !ch.live || !ch.open then return
 
-    ch.socks.push(v)
+    ch.socks.push(Carried(v, ch.inbox.len() + at))
     cv.channels[id] = ch
 
 // The parent has gone, or closed its end.
@@ -368,7 +399,7 @@ private channel_end(id: usize)
     ch.open = false
     ch.pipe = None
     ch.inbox = buf()
-    drop_socks(ch.socks)
+    drop_socks(ch.socks.view())
     ch.socks = buf()
     v.channels[id] = ch
     surrender(ch.keep)
@@ -413,7 +444,7 @@ deliver_lines(id: usize, is_child: bool)
                     ch.inbox = rest
                     v.channels[id] = ch
 
-                if !deliver_one(id, is_child, line) then going = false
+                if !deliver_one(id, is_child, line, take_socket(id, is_child, end + 1)) then going = false
 
 // One message, decoded and handed over. False where the program has been stopped by what was on the
 // channel, so that the rest of the buffer is not walked afterwards.
@@ -422,7 +453,7 @@ deliver_lines(id: usize, is_child: bool)
 // which is the one answer that leaves nothing to look at: the sender is another program of the same
 // system, so a message that will not decode is a defect somebody can fix rather than input from the
 // outside world.
-private deliver_one(id: usize, is_child: bool, line: Buf[u8]) -> bool
+private deliver_one(id: usize, is_child: bool, line: Buf[u8], sock: Value) -> bool
     // A carriage return before the newline, so that a sender written for a line-based protocol on
     // another platform is not a fault.
     var trimmed = line
@@ -434,7 +465,7 @@ private deliver_one(id: usize, is_child: bool, line: Buf[u8]) -> bool
 
         trimmed = shorter
 
-    if trimmed.len() == 0 then return true
+    if trimmed.len() == 0 then return carried_nothing(sock)
 
     val at = if is_child then current().children[id].at else point(0)
 
@@ -459,7 +490,7 @@ private deliver_one(id: usize, is_child: bool, line: Buf[u8]) -> bool
 
         current().children[id] = c
 
-        if c.peer != HostUnknown then return true
+        if c.peer != HostUnknown then return carried_nothing(sock)
 
     val src = source_of("channel", text)
 
@@ -485,10 +516,20 @@ private deliver_one(id: usize, is_child: bool, line: Buf[u8]) -> bool
     // **The socket is the second argument and `null` where there is none**, which is node's shape:
     // `process.on('message', (msg, handle) => …)`. A handler written with one parameter is unchanged
     // by this, a call dropping the arguments a function did not ask for.
-    call_with(fn, v, "onMessage", Some(take_socket(id, is_child)))
+    call_with(fn, v, "onMessage", Some(sock))
     release(mark)
     true
 end deliver_one
+
+// A line that is no message was delivered to nobody, and so is a socket that came with it. False where
+// there was one, the program having been stopped by it.
+private carried_nothing(sock: Value) -> bool
+    sock match
+        Null -> true
+        _ ->
+            orphaned(sock)
+            false
+end carried_nothing
 
 // Call what a program registered, with one argument. `Null` is nobody to call and not an error.
 //

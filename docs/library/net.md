@@ -107,16 +107,22 @@ val server = listen({ port: 3000, reusePort: true }, conn -> conn)
 it.** Two answers are correct depending on the machine, and both say so by name rather than leaving a
 program to guess: a kernel that distributes lets every listener bind, and one that does not answers
 `ENOTSUP` — never a bind that quietly succeeds without sharing anything, which would be a server that
-believes it has a share of the port and does not. macOS is one of the kernels that refuses:
+believes it has a share of the port and does not. Linux distributes and macOS refuses, and a program
+finds out by asking:
 
 ```slate
-import { listen } from slate:net
+import { listen, close } from slate:net
 
-try
-    listen({ port: 0, reusePort: true }, conn -> conn)
-    print("shared")
-catch e
-    print(e.message.contains("ENOTSUP"))
+sharing() =
+    try
+        close(listen({ port: 0, reusePort: true }, conn -> conn))
+        "shared"
+    catch e
+        if e.message.contains("ENOTSUP") then "refused" else e.message
+
+val answer = sharing()
+
+print(answer == "shared" || answer == "refused")
 ```
 
 ```output

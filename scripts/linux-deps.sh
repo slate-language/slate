@@ -25,8 +25,10 @@ NODE_MAJOR="${NODE_MAJOR:-24}"
 # **Six libraries are newer than the build image has, so they are built here from source and
 # linked STATICALLY.** Each is pinned to a release whose headers carry a symbol a binding names:
 #
-#   hiredis  1.0.0+  the RESP3 reply kinds -- `REDIS_REPLY_DOUBLE`, `MAP`, `SET`, `PUSH`, `VERB`,
-#                    `BIGNUM`, `BOOL`, `ATTR`. Ubuntu 22.04 has 0.14.1, which predates RESP3.
+#   hiredis  1.4.1+  the limit on how deep a reply may nest, without which a server can send one that
+#                    never ends and is never refused; and, since 1.0.0, the RESP3 reply kinds --
+#                    `REDIS_REPLY_DOUBLE`, `MAP`, `SET`, `PUSH`, `VERB`, `BIGNUM`, `BOOL`, `ATTR`.
+#                    Ubuntu 22.04 has 0.14.1, which predates RESP3.
 #   libuv    1.49.0+ `UV_TCP_REUSEPORT`, and 1.45.0+ for `UV_CLOCK_MONOTONIC` / `UV_CLOCK_REALTIME`.
 #                    22.04 has 1.43.0 and even 24.04 has only 1.48.0, so no LTS is new enough.
 #   lmdb     1.0.0+  `MDB_PROBLEM`. Every distribution is still on the 0.9 series, 24.04 and
@@ -47,7 +49,7 @@ NODE_MAJOR="${NODE_MAJOR:-24}"
 # -- 22.04 carries `libhiredis.so.0.14` and 24.04 `libhiredis.so.1.1.0`, so a binary linked against
 # either fails to start on the other. Linked in, there is nothing to disagree about: these six
 # disappear from `ldd` entirely and the tarball runs on every distribution the glibc floor allows.
-HIREDIS_VERSION="${HIREDIS_VERSION:-1.4.0}"
+HIREDIS_VERSION="${HIREDIS_VERSION:-1.5.1}"
 LIBUV_VERSION="${LIBUV_VERSION:-1.51.0}"
 LMDB_VERSION="${LMDB_VERSION:-1.0.1}"
 NGHTTP2_VERSION="${NGHTTP2_VERSION:-1.67.0}"
