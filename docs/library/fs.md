@@ -129,7 +129,7 @@ notes.txt
 |---|---|
 | `watch(dir, fn)` | `{ ok: true, value: id }`, or `{ ok: false, error }` for a directory that is not there or is not a directory |
 | `unwatch(id)` | stops that watcher; an id that names nothing is not an error |
-| the event | `{ path, kind }` — the path relative to `dir`, and `"rename"` or `"change"` |
+| the event | `{ path, kind }` — the path relative to `dir`, and `"rename"` or `"change"`; or `{ path: null, kind: "error", error }` where [part of the tree is not watched](#where-part-of-a-tree-cannot-be-watched) |
 
 **The answer is a result, as everywhere in `slate:fs`**, and the id is `setTimeout`'s and `onSignal`'s
 convention: `unwatch` takes it, nothing else reads it, and one that has been stopped names nothing. A
@@ -169,11 +169,33 @@ node's rule too: `fs.watch` is `persistent` unless asked otherwise. So a program
 runs until it calls `unwatch`, and a test that watches must unwatch: one that forgets is failed with
 `left 1 handle open: a file watcher on …`.
 
-### macOS only, for now
+### Where part of a tree cannot be watched
 
-**The tree is watched with FSEvents, which is recursive.** On Linux, inotify watches one directory at
-a time and libuv does not walk the tree, so a recursive watch would silently miss every edit below the
-top level. `watch` answers an error there instead — `cannot watch src: watching a directory tree needs
-macOS's FSEvents, and inotify on this platform watches one directory at a time` — and so does the
-JavaScript back end, even though node can walk the tree itself, so that one program behaves one way on
-either host.
+**The whole tree is watched, on macOS and on Linux**, and a directory made after the watch began is
+watched like the rest. On Linux each directory takes a watch of its own, which a system has a limited
+number of, and a directory has to be readable to be watched. Where that fails as the watch is made,
+`watch` answers `{ ok: false, error }`. Where it fails later, in a directory that has just appeared, the
+rest of the tree is still watched and the handler is told what is not, in an event with a third `kind`:
+
+```slate
+watch("src", e ->
+    if e.kind == "error"
+        stderr(e.error + "\n")
+    else
+        rebuild())
+```
+
+`error` says what to do about it. At the limit on watched directories it is:
+
+```text
+some of src is not being watched, and changes there will not be heard: the limit on watched
+directories has been reached -- raise it with `sudo sysctl fs.inotify.max_user_watches=524288`, then
+start the program again
+```
+
+`path` is `null` in such an event, and each kind of failure is told of once.
+
+**A watched directory that is itself removed or renamed is heard as a `"rename"` of its own name.** On
+Linux that is the end of the watch: an `"error"` event says so, and the watcher no longer keeps the
+program running. On macOS the watch is of the path, so a directory made there again is heard. The
+JavaScript back end is the same on each system.

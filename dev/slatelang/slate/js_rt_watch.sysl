@@ -1,0 +1,434 @@
+module dev.slatelang.slate
+
+// `watch` and `unwatch` in `slate:fs`, as JavaScript: `fs_watch.sysl` and `tree/feed.sysl`, over node's
+// `fs.watch`.
+//
+// **On macOS it is one recursive `fs.watch`; everywhere else it is `DirectoryTree` below**, a watcher per
+// directory and a snapshot of the tree, which is `watch_tree` in `sh.sysl.libuv` written out. node has a
+// recursive watch of its own for those platforms and it is not used: it differs from one release of node
+// to the next, the older ones losing edits to a file that was once saved by a rename, and none of them
+// reports what this does, so one program would hear different things on the two hosts.
+//
+// This is the `$b` block continued, between `js_rt_host_io.sysl`, whose `fsOf`, `uvText`, `ok` and `bad`
+// it uses, and `js_rt_host.sysl`, which closes it.
+js_runtime_watch() -> string = raw"""
+        // -- watching a directory -------------------------------------------------------------------
+        //
+        // Every sentence below is `fs_watch.sysl`'s: the directory is asked about first, and a file is
+        // refused. The event is `{ path, kind }` with node's own two words for the kind, which are
+        // libuv's -- node is libuv underneath -- and `{ path: null, kind: "error", error }` where part
+        // of the tree, or all of it, is no longer watched.
+        //
+        // **A watcher keeps the program alive**, which is node's `persistent` default and the
+        // interpreter's slot in its loop table, so nothing here has to say it.
+        //
+        // **The watcher is stored under the id**, as a signal's listener is, because `unwatch` is
+        // given the id and `close` is the watcher's.
+        const watchers = new Map()
+        let nextWatcher = 0n
+
+        // The sentences of `tree/feed.sysl`, word for word; `tests_fs_watch.sysl` checks.
+        const unwatchedBecause = (e) => {
+            if (e.code === "ENOSPC")
+                return "the limit on watched directories has been reached -- raise it with `sudo sysctl fs.inotify.max_user_watches=524288`, then start the program again"
+
+            if (e.code === "EMFILE")
+                return "the limit on watchers or on open files has been reached -- raise it with `sudo sysctl fs.inotify.max_user_instances=512` or `ulimit -n 4096`, then start the program again"
+
+            if (e.code === "EACCES")
+                return "a directory in it may not be read -- give this user permission to read it, then start the program again"
+
+            return uvText(e)
+        }
+
+        const treeGone = (e) => e.code === "ENOENT" || e.code === "ENOTDIR"
+
+        // How many changes make a burst, after which the tree is looked at again in case the kernel's
+        // queue of events overflowed, and how long the burst is given to end. `tree/feed.sysl`'s.
+        const BURST_SIZE = 1000
+        const BURST_OVER_MS = 250
+
+        // A tree watched one directory at a time.
+        //
+        // **An event is a reason to look at one place again, and what differs from the snapshot is what
+        // is reported.** A directory is watched first and listed second, so what is put into a new one
+        // before its watcher is in the listing and what is put there after is an event.
+        class DirectoryTree {
+            constructor(fs, dir, say) {
+                this.fs = fs
+                this.dir = dir
+                this.root = fs.realpathSync(dir)
+                this.base = this.root.slice(this.root.lastIndexOf("/") + 1)
+                this.say = say
+                this.closed = false
+                this.lost = false
+                this.starting = true
+                this.failure = null
+                this.told = new Set()
+                this.pending = []
+                this.burst = 0
+                this.looking = null
+                this.top = this.nodeOf(fs.lstatSync(this.root, { bigint: true }))
+
+                this.visit(this.top, "", false)
+                this.starting = false
+                this.pending = []
+
+                if (this.failure !== null || !this.top.complete) {
+                    this.close()
+
+                    throw this.failure ?? Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" })
+                }
+            }
+
+            // A name in the snapshot. `complete` is whether a directory is both watched and listed.
+            nodeOf(st) {
+                return { isDir: st.isDirectory(), object: st.dev + ":" + st.ino, stamp: this.stampOf(st),
+                    kids: new Map(), watcher: null, complete: false }
+            }
+
+            stampOf(st) {
+                return [st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(":")
+            }
+
+            absolute(rel) {
+                return rel === "" ? this.root : (this.root === "/" ? "" : this.root) + "/" + rel
+            }
+
+            joined(rel, name) {
+                return rel === "" ? name : rel + "/" + name
+            }
+
+            close() {
+                if (this.closed) return
+
+                this.closed = true
+                this.unwatchUnder(this.top)
+
+                if (this.looking !== null) $.host.clearTimeout(this.looking)
+            }
+
+            unwatchUnder(node) {
+                this.unwatchOne(node)
+
+                for (const kid of node.kids.values()) this.unwatchUnder(kid)
+            }
+
+            unwatchOne(node) {
+                if (node.watcher !== null) node.watcher.close()
+
+                node.watcher = null
+            }
+
+            // The watcher on `rel` heard of `name`.
+            raised(rel, kind, name) {
+                if (this.closed || this.lost) return
+
+                if (typeof name !== "string") this.lookAlong(rel, "compare")
+                else {
+                    this.lookAlong(this.joined(rel, name), kind)
+
+                    // What happens to the watched directory itself is reported under its own last name,
+                    // which an entry of it may share.
+                    if (rel === "" && name === this.base && !this.lost) this.lookAtRoot(kind === "rename")
+                }
+
+                this.deliver()
+            }
+
+            // Look at `rel`, or at the first directory on the way to it that the snapshot does not have.
+            lookAlong(rel, look) {
+                if (rel === "") return this.lookAtRoot(false)
+
+                const parts = rel.split("/")
+                let node = this.top
+                let at = ""
+
+                for (let i = 0; i < parts.length - 1; i++) {
+                    const next = node.kids.get(parts[i])
+
+                    if (next === undefined || !next.isDir) return this.lookAt(node, at, parts[i], "rename")
+
+                    node = next
+                    at = this.joined(at, parts[i])
+                }
+
+                this.lookAt(node, at, parts[parts.length - 1], look)
+            }
+
+            lookAtRoot(rewatch) {
+                let there
+
+                try {
+                    there = this.fs.lstatSync(this.root).isDirectory()
+                } catch (e) {
+                    there = !treeGone(e)
+                }
+
+                if (there) return this.visit(this.top, "", rewatch)
+
+                this.lost = true
+                this.retireUnder(this.top, "")
+                this.unwatchOne(this.top)
+                this.pending.push({ gone: true })
+            }
+
+            // Compare one name with the snapshot. `look` is what an event said of it, "rename" or
+            // "change", or "compare" where none did, or "rewatch" where every directory's watcher is to
+            // be replaced as well: a watcher follows the directory it was given and not the name.
+            lookAt(parent, dir, name, look) {
+                const rel = this.joined(dir, name)
+                const known = parent.kids.get(name)
+                let st
+
+                try {
+                    st = this.fs.lstatSync(this.absolute(rel), { bigint: true })
+                } catch (e) {
+                    if (!treeGone(e)) this.complain(e)
+                    else if (known !== undefined) {
+                        parent.kids.delete(name)
+                        this.retire(known, rel)
+                    }
+
+                    return
+                }
+
+                const isDir = st.isDirectory()
+
+                if (known !== undefined && known.isDir && isDir && known.object === st.dev + ":" + st.ino) {
+                    if (look !== "change") this.visit(known, rel, look !== "compare")
+                    else if (!known.complete) this.visit(known, rel, false)
+
+                    return
+                }
+
+                if (known !== undefined && !known.isDir && !isDir) {
+                    const now = this.stampOf(st)
+
+                    // An event saying the contents changed is believed over an equal stamp: two writes
+                    // within one tick of the file system's clock leave the same one.
+                    if (look === "change" || known.stamp !== now) {
+                        known.stamp = now
+                        this.note("change", rel)
+                    }
+
+                    return
+                }
+
+                if (known !== undefined) this.retire(known, rel)
+
+                const node = this.nodeOf(st)
+
+                parent.kids.set(name, node)
+                this.note("rename", rel)
+
+                if (isDir) this.visit(node, rel, false)
+            }
+
+            // Watch a directory if it needs a watcher, and only then compare its entries.
+            visit(node, rel, rewatch) {
+                if (this.starting && this.failure !== null) return
+
+                node.complete = true
+
+                if (rewatch || node.watcher === null) {
+                    const old = node.watcher
+
+                    // Started before the old one is closed: on one directory the two share a kernel
+                    // watch, and what is already queued on it is kept.
+                    node.watcher = null
+
+                    try {
+                        const w = this.fs.watch(this.absolute(rel), { persistent: true })
+
+                        w.on("change", (kind, name) => this.raised(rel, kind, name))
+                        w.on("error", (e) => {
+                            if (this.closed || this.lost) return
+
+                            this.complain(e)
+                            this.deliver()
+                        })
+
+                        node.watcher = w
+                    } catch (e) {
+                        node.complete = false
+
+                        if (!treeGone(e)) this.complain(e)
+                    }
+
+                    if (old !== null) old.close()
+                }
+
+                let names
+
+                try {
+                    names = this.fs.readdirSync(this.absolute(rel))
+                } catch (e) {
+                    node.complete = false
+
+                    // One that has gone is its parent's to report.
+                    if (!treeGone(e)) this.complain(e)
+
+                    return
+                }
+
+                for (const name of new Set([...node.kids.keys(), ...names]))
+                    this.lookAt(node, rel, name, rewatch ? "rewatch" : "compare")
+            }
+
+            // Everything under a name that has gone, then the name.
+            retire(node, rel) {
+                this.retireUnder(node, rel)
+                this.unwatchOne(node)
+                this.note("rename", rel)
+            }
+
+            retireUnder(node, rel) {
+                for (const [name, kid] of node.kids) this.retire(kid, this.joined(rel, name))
+
+                node.kids.clear()
+            }
+
+            note(kind, rel) {
+                if (!this.starting) this.pending.push({ kind, path: rel })
+            }
+
+            // The same failure is met again at every directory it stops, and is told of once.
+            complain(e) {
+                if (this.starting) this.failure ??= e
+                else if (!this.told.has(e.code)) {
+                    this.told.add(e.code)
+                    this.pending.push({ failed: e })
+                }
+            }
+
+            // **The program is called only here**, when the snapshot is whole again, so it may stop the
+            // watch or change the files.
+            deliver() {
+                const batch = this.pending
+
+                this.pending = []
+                this.burst += batch.length
+
+                if (this.burst >= BURST_SIZE && this.looking === null && !this.lost)
+                    this.looking = $.host.setTimeout(() => {
+                        this.looking = null
+                        this.burst = 0
+
+                        if (this.closed || this.lost) return
+
+                        this.lookAtRoot(false)
+                        this.deliver()
+                    }, BURST_OVER_MS)
+
+                for (const n of batch) {
+                    if (this.closed) return
+
+                    if (n.failed !== undefined)
+                        this.say(null, "error", "some of " + this.dir + " is not being watched, and changes there will not be heard: " + unwatchedBecause(n.failed))
+                    else if (n.gone) {
+                        this.say(this.base, "rename")
+
+                        if (this.closed) return
+
+                        this.say(null, "error", this.dir + " has gone, and nothing more will be heard from it -- watch it again once it is back")
+                        this.close()
+                    } else this.say(n.path, n.kind)
+                }
+            }
+        }
+
+        B.watch = (...args) => {
+            // **A count is a floor**, the interpreter's `wants`: a surplus is dropped, too few faults.
+            if (args.length < 2)
+                fault("`watch` takes a directory and a function, and was given " + args.length +
+                    (args.length === 1 ? " argument" : " arguments"))
+
+            if (!$.isStr(args[0])) fault("`watch` takes a directory, and this is " + typeName(args[0]))
+
+            const f = args[1]
+
+            if (typeof f !== "function")
+                fault("`watch` needs a function to call, and this is " + typeName(f))
+
+            const dir = args[0]
+            const fs = fsOf("watch")
+
+            try {
+                if (!fs.statSync(dir).isDirectory()) return bad("cannot watch " + dir + ": it is not a directory")
+            } catch (e) {
+                return bad("cannot watch " + dir + ": " + uvText(e))
+            }
+
+            const id = ++nextWatcher
+
+            const say = (path, kind, error) => {
+                if (!watchers.has(id)) return
+
+                const fields = [["path", path], ["kind", kind]]
+
+                if (error !== undefined) fields.push(["error", error])
+
+                $.callback(f, [$.obj(fields)], "watch")
+            }
+
+            if (typeof process === "undefined" || process.platform !== "darwin") {
+                try {
+                    watchers.set(id, new DirectoryTree(fs, dir, say))
+                } catch (e) {
+                    return bad("cannot watch " + dir + ": " + unwatchedBecause(e))
+                }
+
+                return ok(id)
+            }
+
+            let watcher
+
+            try {
+                watcher = fs.watch(dir, { recursive: true, persistent: true })
+            } catch (e) {
+                return bad("cannot watch " + dir + ": " + uvText(e))
+            }
+
+            watchers.set(id, watcher)
+
+            watcher.on("change", (kind, filename) =>
+                say(typeof filename === "string" ? filename : null, kind === "change" ? "change" : "rename"))
+
+            // **A failure the watcher reports later gives it back**, which is the interpreter's
+            // rule: a watcher that can say nothing more is no reason to keep running. Without a
+            // listener node would raise it as an uncaught error.
+            watcher.on("error", () => {
+                watchers.delete(id)
+                watcher.close()
+            })
+
+            return ok(id)
+        }
+
+        B.unwatch = (...args) => {
+            if (args.length < 1)
+                fault("`unwatch` takes the id `watch` answered, and was given " + args.length +
+                    (args.length === 1 ? " argument" : " arguments"))
+
+            if (!$.isInt(args[0]))
+                fault("a watcher is stopped by the id `watch` answered, and this is " + typeName(args[0]))
+
+            const held = watchers.get(args[0])
+
+            // **An id that names nothing is not an error**, which is `clearTimeout`'s rule.
+            if (held === undefined) return null
+
+            watchers.delete(args[0])
+            held.close()
+
+            return null
+        }
+
+        // **`slate dev`'s, and `slate dev` is the interpreter's**: it starts a server as a child and
+        // proxies it, which no JavaScript host is asked to do. A refusal in its own words rather than a
+        // second copy of `watch_counts`' list kept in step by hand.
+        B.watchCounts = () => {
+            fault("`watchCounts` is the rule `slate dev` and `slate run --watch` restart by, and runs in the interpreter only")
+        }
+    """

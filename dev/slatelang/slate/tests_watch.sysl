@@ -8,6 +8,7 @@ import sysl.buf.{Buf, buf}
 import sysl.fs.{read_bytes, write_text}
 import sysl.text.{Search, from_utf8_unchecked, replace_all, str_builder}
 import sysl.time.millis
+import sysl.{os, MacOS}
 
 // `slate run --watch`: a program started, stopped and started again as its sources change.
 //
@@ -15,7 +16,7 @@ import sysl.time.millis
 // real thing: a test binary is not a slate executable, so it has nothing to start that would run a
 // `.sl` file (`tests_cluster.sysl` meets the same wall). The program file is `main.sl` all the same,
 // written as a shell script -- so everything the watcher itself decides is exercised for real: the
-// FSEvents watch of a real directory, which names count, the settle timer, SIGTERM then SIGKILL, the
+// watch of a real directory, which names count, the settle timer, SIGTERM then SIGKILL, the
 // restart, the wait after a crash, and the status at the end. What the child does is append a line to
 // a log OUTSIDE the watched tree, which is how a test sees each run.
 //
@@ -29,7 +30,7 @@ private val EditAt: u64 = 600
 private val Restarted: u64 = 1500
 
 // The bound on any one watch.
-private val WatchdogMs: u64 = 15000
+private val WatchdogMs: u64 = 30000
 
 // A watched project and the log its runs write: `<top>/proj` is watched, `<top>/out.log` is not.
 private struct Scene
@@ -80,6 +81,11 @@ private logged(sc: Scene) -> string
 private after(w: &Watcher, ms: u64, f: &Fn() -> unit)
     w.events.after(millis(long(ms)), (_) -> f())
 
+// `f`, once, as soon as `ready` answers yes. The watchdog is what ends a wait for something that never
+// comes, so a slow machine takes longer and does not fail.
+private once(w: &Watcher, ready: &Fn() -> bool, f: &Fn() -> unit)
+    after(w, 20, () -> if ready() then f() else once(w, ready, f))
+
 // A watch of the scene's project, started; `grace` is `--grace`.
 private watching(sc: Scene, grace: u64, signals: bool, notes: &Notes) -> &Watcher
     var argv: Buf[string] = buf()
@@ -115,8 +121,9 @@ A_WATCHED_PROGRAM_STARTS_AGAIN_WHEN_ITS_SOURCE_CHANGES()
     var notes: &Notes = Notes(buf(), false)
     val w = watching(sc, 2000, false, notes)
 
-    after(w, EditAt, () -> put(sc, "main.sl", "echo two >> <log>\nexec sleep 30\n"))
-    after(w, EditAt + Restarted, () -> stop_watch(w, libuv.SIGTERM))
+    after(w, EditAt, () -> once(w, () -> logged(sc) == "one\n", () ->
+        put(sc, "main.sl", "echo two >> <log>\nexec sleep 30\n")
+        once(w, () -> logged(sc) == "one\ntwo\n", () -> stop_watch(w, libuv.SIGTERM))))
     ran(w, notes)
 
     assert_eq(logged(sc), "one\ntwo\n")
@@ -126,6 +133,44 @@ A_WATCHED_PROGRAM_STARTS_AGAIN_WHEN_ITS_SOURCE_CHANGES()
     // **The status is the child's**, as a shell reports it: `sleep` ended by the SIGTERM the stop
     // passed on is 128 + 15.
     assert_eq(w.status, 143)
+
+    scrub(sc.top)
+
+@test
+A_FILE_IN_A_DIRECTORY_MADE_WHILE_WATCHING_RESTARTS_A_WATCHED_PROGRAM()
+    val sc = scene("echo run >> <log>\nexec sleep 30\n")
+    var notes: &Notes = Notes(buf(), false)
+    val w = watching(sc, 2000, false, notes)
+
+    after(w, EditAt, () -> once(w, () -> logged(sc) == "run\n", () ->
+        libuv.mkdir_sync(s"${sc.proj}/lib").unwrap()
+        put(sc, "lib/panel.sl", "a helper\n")
+        once(w, () -> logged(sc) == "run\nrun\n", () ->
+            put(sc, "lib/panel.sl", "the same helper, changed\n")
+            once(w, () -> logged(sc) == "run\nrun\nrun\n", () -> stop_watch(w, libuv.SIGTERM)))))
+    ran(w, notes)
+
+    assert_eq(w.starts, 3)
+    assert(notes.said().contains("slate: lib/panel.sl changed -- restarting"), notes.said())
+
+    scrub(sc.top)
+
+// **On macOS the watch goes by the path**, so a directory made again under it is heard as well and
+// there is no end to tell of; anywhere else it is the last thing there is to hear.
+@test
+A_PROJECT_THAT_IS_REMOVED_ENDS_THE_WATCH_WHEN_ITS_PROGRAM_ENDS()
+    if os() == MacOS then return
+
+    val sc = scene("echo run >> <log>\nexec sleep 30\n")
+    var notes: &Notes = Notes(buf(), false)
+    val w = watching(sc, 2000, false, notes)
+
+    once(w, () -> logged(sc) == "run\n", () -> scrub(sc.proj))
+    ran(w, notes)
+
+    // The program was started once more for the removal of its own source, and could not be.
+    assert(notes.said().contains(s"slate: ${sc.proj} has gone, and nothing more will be heard from it"), notes.said())
+    assert(w.status != 0, s"${w.status}")
 
     scrub(sc.top)
 
@@ -201,7 +246,7 @@ A_CRASHING_WATCHED_PROGRAM_WAITS_FOR_A_CHANGE_RATHER_THAN_LOOPING()
         put(sc, "main.sl", "echo again >> <log>\nexit 4\n"))
 
     // The edit that "fixes" it is what starts it again.
-    after(w, Restarted * 2, () -> stop_watch(w, libuv.SIGINT))
+    once(w, () -> notes.said().contains("exited with status 4"), () -> stop_watch(w, libuv.SIGINT))
     ran(w, notes)
 
     assert_eq(logged(sc), "crash\nagain\n")

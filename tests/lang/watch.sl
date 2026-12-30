@@ -11,15 +11,15 @@
 // `listening` writes probe files until one of them is heard, and only then does a test make the
 // change it is about. Every assertion names its own file, so a late probe event cannot be mistaken
 // for the one a test wanted.
-//
-// **Off macOS `watch` answers an error rather than watching one level deep**, so every test that
-// needs a watcher skips there, and says why.
 
 import { watch, unwatch, mkdirSync, writeFileSync, appendFileSync, removeSync, renameSync, rmdirSync, readDirSync, statSync } from slate:fs
 import { pid } from slate:process
 
 // How long a test waits for an event before it says it never came, in milliseconds.
-val Patience = 5000
+//
+// **Counted in turns of a ten-millisecond sleep**, so a machine too busy to give this program a turn does
+// not run the limit out while it stands still.
+val Patience = 15000
 
 // A value whose type the checker cannot see, so that a refusal is the MACHINE's rather than the
 // pass's. `tests/lang/spawn.sl` has the same helper for the same reason.
@@ -57,9 +57,7 @@ async listening(dir)
     val heard = []
     val started = watch(dir, e -> heard.push(e))
 
-    if !started.ok
-        scrub(dir)
-        skip(started.error)
+    assert(started.ok, "the watch did not start: " + string(started.error ?? ""))
 
     var n = 0
 
@@ -202,6 +200,141 @@ async A_DIRECTORY_MADE_AFTER_THE_WATCH_BEGAN_IS_WATCHED_TOO()
     assert(came, "nothing was heard about later/new.txt")
     scrub(dir)
 
+@test
+async A_CHANGE_AND_A_REMOVAL_AND_A_RENAME_IN_A_DIRECTORY_MADE_LATER_ARE_HEARD()
+    val dir = scratch("later")
+    val w = await listening(dir)
+
+    mkdirSync(dir + "/later")
+    writeFileSync(dir + "/later/kept.txt", "one")
+    writeFileSync(dir + "/later/doomed.txt", "one")
+    writeFileSync(dir + "/later/before.txt", "one")
+
+    val made = await heardOf(w, e -> e.path == "later/before.txt")
+
+    // **From here on**: what was heard of the files being made is not what this test is about.
+    w.heard.clear()
+    appendFileSync(dir + "/later/kept.txt", " two")
+    removeSync(dir + "/later/doomed.txt")
+    renameSync(dir + "/later/before.txt", dir + "/later/after.txt")
+
+    val changed = await heardOf(w, e -> e.path == "later/kept.txt")
+    val gone = await heardOf(w, e -> e.path == "later/doomed.txt" && e.kind == "rename")
+    val old = await heardOf(w, e -> e.path == "later/before.txt" && e.kind == "rename")
+    val fresh = await heardOf(w, e -> e.path == "later/after.txt" && e.kind == "rename")
+
+    unwatch(w.id)
+
+    assert(made, "nothing was heard about later/before.txt")
+    assert(changed, "the change was not heard")
+    assert(gone, "the removal was not heard")
+    assert(old, "the old name was not heard")
+    assert(fresh, "the new name was not heard")
+    scrub(dir)
+
+@test
+async A_DIRECTORY_MADE_AND_FILLED_AT_ONCE_IS_HEARD_WHOLE()
+    // **There is no turn of the loop between any two of these**, so every one of them is on the disk
+    // before anything can be told that the first directory is there.
+    val dir = scratch("filled")
+    val w = await listening(dir)
+
+    mkdirSync(dir + "/a")
+    mkdirSync(dir + "/a/b")
+    mkdirSync(dir + "/a/b/c")
+    writeFileSync(dir + "/a/one.txt", "1")
+    writeFileSync(dir + "/a/b/two.txt", "2")
+    writeFileSync(dir + "/a/b/c/three.txt", "3")
+
+    val one = await heardOf(w, e -> e.path == "a/one.txt")
+    val two = await heardOf(w, e -> e.path == "a/b/two.txt")
+    val three = await heardOf(w, e -> e.path == "a/b/c/three.txt")
+
+    // And the innermost is watched, and not only read once.
+    writeFileSync(dir + "/a/b/c/four.txt", "4")
+
+    val four = await heardOf(w, e -> e.path == "a/b/c/four.txt")
+
+    unwatch(w.id)
+
+    assert(one, "nothing was heard about a/one.txt")
+    assert(two, "nothing was heard about a/b/two.txt")
+    assert(three, "nothing was heard about a/b/c/three.txt")
+    assert(four, "nothing was heard about a/b/c/four.txt")
+    scrub(dir)
+
+@test
+async A_DIRECTORY_REMOVED_IS_HEARD_WITH_WHAT_WAS_IN_IT()
+    val dir = scratch("undone")
+
+    mkdirSync(dir + "/sub")
+    writeFileSync(dir + "/sub/inner.txt", "one")
+
+    val w = await listening(dir)
+
+    removeSync(dir + "/sub/inner.txt")
+    rmdirSync(dir + "/sub")
+
+    val inner = await heardOf(w, e -> e.path == "sub/inner.txt" && e.kind == "rename")
+    val sub = await heardOf(w, e -> e.path == "sub" && e.kind == "rename")
+
+    // **The name is free again, and a directory made under it is watched like the first.**
+    mkdirSync(dir + "/sub")
+    writeFileSync(dir + "/sub/second.txt", "one")
+
+    val second = await heardOf(w, e -> e.path == "sub/second.txt")
+
+    unwatch(w.id)
+
+    assert(inner, "the file's removal was not heard")
+    assert(sub, "the directory's removal was not heard")
+    assert(second, "the directory made again was not watched")
+    scrub(dir)
+
+@test
+async THE_WATCHED_DIRECTORY_ITSELF_REMOVED_IS_HEARD_UNDER_ITS_OWN_NAME()
+    val dir = scratch("whole")
+
+    writeFileSync(dir + "/inside.txt", "one")
+
+    val w = await listening(dir)
+
+    scrub(dir)
+
+    // **Only the directory itself is asked about**: whether each thing in it is reported as well is the
+    // platform's, FSEvents saying nothing of them once the directory they were in has gone.
+    val itself = await heardOf(w, e -> e.path != null && dir.endsWith("/" + e.path) && e.kind == "rename")
+
+    // Where that ended the watch the id names nothing by now, which is not an error either.
+    unwatch(w.id)
+
+    assert(itself, "the directory was not heard")
+
+@test
+async THREE_HUNDRED_FILES_AT_ONCE_ARE_EACH_HEARD()
+    val dir = scratch("many")
+    val w = await listening(dir)
+
+    mkdirSync(dir + "/many")
+
+    for i in 0..<300
+        writeFileSync(dir + "/many/" + string(i) + ".txt", "x")
+
+    val names = Set()
+    var waited = 0
+
+    while names.size < 300 && waited <= Patience
+        for e in w.heard
+            if e.path != null && e.path.startsWith("many/") then names.add(e.path)
+
+        w.heard.clear()
+        await sleep(10)
+        waited = waited + 10
+
+    unwatch(w.id)
+    assertEq(names.size, 300)
+    scrub(dir)
+
 // -- stopping -------------------------------------------------------------------------------------
 
 @test
@@ -221,6 +354,42 @@ async A_STOPPED_WATCHER_HEARS_NOTHING_MORE()
 
     assert(came, "the witness heard nothing")
     assertEq(stopped.heard.some(e -> e.path == "after.txt"), false)
+    scrub(dir)
+
+@test
+async A_WATCHER_STOPPED_WHILE_CHANGES_ARE_ARRIVING_HEARS_NONE_OF_THE_REST()
+    val dir = scratch("midway")
+    val witness = await listening(dir)
+    val heard = []
+    var id = null
+
+    // **It stops itself from inside the first event of the burst**, with the rest already queued.
+    val started = watch(dir, e ->
+        if e.path != null && e.path.startsWith("burst")
+            heard.push(e)
+            unwatch(id))
+
+    id = started.value
+
+    var n = 0
+
+    // A watcher takes a moment to start, so the burst goes on until its first event has been heard.
+    while heard.length == 0 && n * 20 <= Patience
+        for i in 0..<20
+            n = n + 1
+            writeFileSync(dir + "/burst" + string(n), "x")
+
+        await sleep(20)
+
+    writeFileSync(dir + "/last.txt", "x")
+
+    val came = await heardOf(witness, e -> e.path == "last.txt")
+
+    unwatch(witness.id)
+    unwatch(id)
+
+    assert(came, "the witness heard nothing")
+    assertEq(heard.length, 1)
     scrub(dir)
 
 @test
@@ -268,9 +437,7 @@ async A_WATCHER_KEEPS_THE_PROGRAM_RUNNING_UNTIL_IT_IS_STOPPED()
             settled = true
             settle(heardFinal, true))
 
-    if !started.ok
-        scrub(dir)
-        skip(started.error)
+    assert(started.ok, "the watch did not start: " + string(started.error ?? ""))
 
     var n = 0
 

@@ -5,13 +5,20 @@ import sh.sysl.libuv
 import sysl.fs.{remove_file, write_text}
 import sysl.text.{Search, replace_all}
 import sysl.{os, MacOS}
+import sysl.buf.{Buf, buf}
+import sysl.container.set
+import sysl.time.{Duration, millis}
+import sh.sysl.kairos
+import sh.sysl.kairos.uv
+import dev.slatelang.slate.tree.{NoWatchersLeft, NoWatchesLeft, NotReadable, TreeFeed, TreeNews, close_tree,
+                                 gone_sentence, next_news, open_tree, partly_sentence, unwatched_because}
 
 // `watch` and `unwatch` in `slate:fs`, where only the interpreter can be asked.
 //
 // **What a running program sees is `tests/lang/watch.sl`'s**, which both back ends run. What is here
 // is what that file cannot reach: a fault inside a handler ending the program, a forgotten watcher
-// named in a test's leak report, and the two hosts agreeing on the sentence a platform without a
-// recursive watcher is answered with.
+// named in a test's leak report, the two hosts agreeing on what is said where part of a tree is not
+// watched, and the source that watches a directory at a time, which macOS is asked for here too.
 
 private val WatchImport: string = "import { watch, unwatch, writeFileSync } from slate:fs\n"
 
@@ -37,8 +44,6 @@ private val Prober: string =
 
 @test
 a_fault_inside_a_watch_handler_stops_the_program()
-    if os() != MacOS then return
-
     // As one inside a timer callback does. **The interval is what proves it**: it would otherwise
     // run for five seconds and the program would end with nothing said.
     val said = watched(Prober + "boom(e)\n    throw \"the handler threw\"\nwatch(\"<dir>\", boom)\n")
@@ -47,8 +52,6 @@ a_fault_inside_a_watch_handler_stops_the_program()
 
 @test
 a_handler_is_given_the_path_and_the_kind()
-    if os() != MacOS then return
-
     // The interpreter's half of `tests/lang/watch.sl`'s shape check, through the in-process runner
     // rather than `slate test`: the first probe heard ends the program. **An event about the watched
     // directory itself is passed over** -- FSEvents can report one before the first probe, and on a
@@ -68,26 +71,29 @@ a_handler_is_given_the_path_and_the_kind()
     assert_eq(said, "true true")
 
 @test
-off_macos_watch_answers_an_error_naming_why()
-    // **The refusal is checked where it happens**: on macOS the same program is answered a watcher,
-    // which it gives straight back.
-    val said = watched("val r = watch(\"<dir>\", e -> e)\nif r.ok\n    unwatch(r.value)\n    print(\"watching\")\nelse\n    print(r.error)\n")
-
-    if os() == MacOS
-        assert_eq(said, "watching")
-    else
-        assert(said.contains(TreeWatchUnavailable), said)
-
-@test
-both_hosts_say_the_same_thing_off_macos()
-    // The JavaScript back end writes the sentence out rather than being handed it, being a raw
+both_hosts_say_the_same_thing_of_a_tree_that_is_not_all_watched()
+    // The JavaScript back end writes the sentences out rather than being handed them, being a raw
     // string of JavaScript, so this is what keeps the two from drifting.
-    assert(js_runtime_host_io().contains(TreeWatchUnavailable))
+    val js = js_runtime_watch()
+
+    assert(js.contains(NoWatchesLeft))
+    assert(js.contains(NoWatchersLeft))
+    assert(js.contains(NotReadable))
+
+    val why = unwatched_because(libuv.Error(libuv.ENOSPC))
+
+    assert_eq(why, NoWatchesLeft)
+    assert_eq(partly_sentence("src", libuv.Error(libuv.EMFILE)),
+        s"some of src is not being watched, and changes there will not be heard: ${NoWatchersLeft}")
+    assert(js.contains("\"some of \" + this.dir + \" is not being watched, and changes there will not be heard: \""))
+    assert_eq(gone_sentence("src"), "src has gone, and nothing more will be heard from it -- watch it again once it is back")
+    assert(js.contains("this.dir + \" has gone, and nothing more will be heard from it -- watch it again once it is back\""))
+
+    // Anything else is the system's own words.
+    assert_eq(unwatched_because(libuv.Error(libuv.ENOENT)), s"${libuv.Error(libuv.ENOENT)}")
 
 @test
 a_watcher_a_test_forgets_is_named_in_its_leak_report()
-    if os() != MacOS then return
-
     // **A watcher keeps the program alive**, so one a test never stops would hold that test's drain
     // open; the bounded drain gives up, and the report says what was left rather than only that
     // something was.
@@ -102,3 +108,171 @@ a_watcher_a_test_forgets_is_named_in_its_leak_report()
     scrub(dir)
 
     assert(said.contains("left 1 handle open: a file watcher on " + dir), said)
+
+// -- a directory at a time ------------------------------------------------------------------------
+
+private struct Watched
+    dir: string
+    lp: &kairos.Loop[uv.Uv]
+    feed: TreeFeed
+
+// How long a test waits for one thing to be heard.
+private val HeardWithin: Duration = millis(30000)
+
+private watched_by_directory() -> Watched
+    val dir = libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap()
+    val io = uv.uv()
+
+    Watched(dir, kairos.event_loop(io), open_tree(io, dir, true).unwrap())
+
+// The next thing the tree says that `wanted` accepts.
+private heard_first(w: Watched, wanted: &Fn(TreeNews) -> bool) -> TreeNews
+    loop
+        w.lp.block_on(w.lp.timeout(HeardWithin, next_news(w.feed))).expect("the loop ran") match
+            None -> assert(false, "nothing was heard in time")
+            Some(r) ->
+                val n = r.unwrap()
+
+                if wanted(n) then return n
+
+private named(n: TreeNews, name: string, renamed: bool) -> bool = n match
+    Heard(Some(p), r) -> p == name && r == renamed
+    _ -> false
+
+private finish(w: Watched)
+    close_tree(w.feed)
+    w.lp.run()
+
+    if libuv.stat_sync(w.dir).is_ok() then scrub(w.dir)
+
+@test
+A_TREE_WATCHED_BY_DIRECTORY_SAYS_RENAME_FOR_A_NAME_AND_CHANGE_FOR_CONTENTS()
+    val w = watched_by_directory()
+
+    write_text(s"${w.dir}/a.txt", "one").unwrap()
+    heard_first(w, (n) -> named(n, "a.txt", true))
+
+    write_text(s"${w.dir}/a.txt", "one and more").unwrap()
+    heard_first(w, (n) -> named(n, "a.txt", false))
+
+    libuv.rename_sync(s"${w.dir}/a.txt", s"${w.dir}/b.txt").unwrap()
+    heard_first(w, (n) -> named(n, "a.txt", true))
+
+    remove_file(s"${w.dir}/b.txt").unwrap()
+    finish(w)
+
+@test
+A_WATCHED_DIRECTORY_THAT_GOES_SAYS_SO_LAST()
+    val w = watched_by_directory()
+
+    // **Something is heard first**, so the watcher is known to be running.
+    write_text(s"${w.dir}/a.txt", "one").unwrap()
+    heard_first(w, (n) -> named(n, "a.txt", true))
+    libuv.sleep(600)
+    scrub(w.dir)
+
+    val name = w.dir.split("/")
+
+    heard_first(w, (n) -> named(n, "a.txt", true))
+    heard_first(w, (n) -> named(n, name[name.len - 1], true))
+    heard_first(w, (n) -> n match
+        Gone(why) -> why == gone_sentence(w.dir)
+        _ -> false)
+
+    finish(w)
+
+@test
+A_DIRECTORY_THAT_MAY_NOT_BE_READ_IS_TOLD_OF_AND_THE_REST_IS_STILL_WATCHED()
+    val w = watched_by_directory()
+    val locked = s"${w.dir}/locked"
+
+    libuv.mkdir_sync(locked).unwrap()
+    libuv.chmod_sync(locked, 0).unwrap()
+
+    // **An administrator may read anything**, so there is nothing here to refuse one.
+    if libuv.scandir_sync(locked).is_ok()
+        finish(w)
+        return
+
+    heard_first(w, (n) -> n match
+        Partly(why) -> why == partly_sentence(w.dir, libuv.Error(libuv.EACCES))
+        _ -> false)
+
+    write_text(s"${w.dir}/open.txt", "one").unwrap()
+    heard_first(w, (n) -> named(n, "open.txt", true))
+
+    // The same directory is there from the start for a second watch, which is refused outright.
+    open_tree(uv.uv(), w.dir, true) match
+        Ok(f) ->
+            close_tree(f)
+            assert(false, "a tree that could not be read was watched")
+        Err(why) -> assert_eq(why, NotReadable)
+
+    libuv.chmod_sync(locked, 448).unwrap()
+    finish(w)
+
+// How many files are more than Linux's queue holds the events of: each is a name made and a name
+// written to, and the queue is 16,384 long.
+private val PastTheQueue: int = 12000
+
+@test
+MORE_CHANGES_AT_ONCE_THAN_THE_KERNEL_QUEUES_ARE_ALL_HEARD()
+    val w = watched_by_directory()
+
+    for i in 0..<PastTheQueue
+        write_text(s"${w.dir}/${i}.txt", "x").unwrap()
+
+    var names = set[string]()
+
+    while int(names.len()) < PastTheQueue
+        heard_first(w, (n) -> n match
+            Heard(Some(p), true) -> p.ends_with(".txt")
+            _ -> false) match
+            Heard(Some(p), _) -> names.add(p)
+            _ -> ()
+
+    assert_eq(int(names.len()), PastTheQueue)
+    finish(w)
+
+@test
+A_TREE_CLOSED_WHILE_CHANGES_ARE_QUEUED_HANDS_OVER_NONE_OF_THEM()
+    val w = watched_by_directory()
+
+    for i in 0..<50
+        write_text(s"${w.dir}/${i}.txt", "x").unwrap()
+
+    heard_first(w, (n) -> true)
+    close_tree(w.feed)
+
+    // Closing it again is nothing, and so is asking for more.
+    close_tree(w.feed)
+    assert(w.lp.block_on(next_news(w.feed)).expect("the loop ran").unwrap_err() == libuv.Error(libuv.ECANCELED))
+    finish(w)
+
+// **The same burst under node**, which has its own copy of all this. On macOS node is asked for
+// FSEvents, which has no such queue and drops nothing it says nothing of.
+@test
+more_changes_at_once_than_the_kernel_queues_are_all_heard_under_node()
+    if os() == MacOS then return
+
+    val dir = libuv.mkdtemp_sync("/tmp/slate-watch-XXXXXX").unwrap()
+    val said = node_said(WatchImport + replace_all(replace_all(
+        "val names = Set()\n" +
+        "var w = null\n" +
+        "heard(e)\n" +
+        "    if e.path == null then return\n" +
+        "    names.add(e.path)\n" +
+        "    if names.size == <many>\n" +
+        "        print(\"all\")\n" +
+        "        unwatch(w)\n" +
+        "        clearTimeout(t)\n" +
+        "late()\n" +
+        "    print(\"only\", names.size)\n" +
+        "    unwatch(w)\n" +
+        "w = watch(\"<dir>\", heard).value\n" +
+        "val t = setTimeout(late, 60000)\n" +
+        "for i in 0..<<many>\n" +
+        "    writeFileSync(\"<dir>/\" + string(i), \"x\")\n", "<many>", s"${PastTheQueue}"), "<dir>", dir))
+
+    scrub(dir)
+    assert_eq(said.trim(), "all")

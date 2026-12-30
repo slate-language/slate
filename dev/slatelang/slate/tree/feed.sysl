@@ -1,0 +1,239 @@
+module dev.slatelang.slate.tree
+
+import sh.sysl.kairos.uv
+import sh.sysl.libuv
+import sh.sysl.libuv.Handle
+import sysl.buf.{Buf, buf}
+import sysl.{os, MacOS}
+
+// The changes under a directory, one at a time, on macOS and on Linux: what `watch` in `slate:fs`
+// (`fs_watch.sysl`) and `slate run --watch` (`watch.sysl`) both read.
+//
+// **There are two sources and one stream.** On macOS it is kairos's `io.watch`, one FSEvents watcher
+// over the whole tree. inotify watches one directory at a time, so everywhere else it is libuv's
+// `watch_tree`, which keeps a watcher per directory and a snapshot of the tree, and reports what differs
+// from the snapshot -- so what is written into a directory as it is made is not missed.
+//
+// **What `watch_tree` reports is said in FSEvents' terms**: a name that appeared or went is a rename,
+// and new contents are a change. The JavaScript back end's half of this is `js_rt_watch.sysl`, and the
+// sentences here are repeated there; `tests_fs_watch.sysl` holds the two together.
+//
+// **A module of its own because it waits with sysl's `park`**, a name `vm.sysl` has taken for setting a
+// slate machine aside.
+
+// What a watched tree has to say.
+enum TreeNews
+    // A name under the tree, if the platform gave one, and whether it appeared or went.
+    Heard(name: Option[string], renamed: bool)
+
+    // Part of the tree is not being watched. The rest still is.
+    Partly(why: string)
+
+    // The watched directory itself has gone, and this is the last there is to hear.
+    Gone(why: string)
+
+// Where the changes come from.
+enum TreeFeed
+    Whole(watch: &uv.Watch)
+    PerDirectory(dirs: &DirectoryFeed)
+
+// Once this many changes have come, the tree is looked at again when they have had time to stop.
+//
+// **The kernel's queue of events is finite and nothing says that it overflowed**
+// (`fs.inotify.max_queued_events`, 16,384 as a rule), so after a burst the snapshot is what finds the
+// names whose events were dropped.
+private val BurstSize: usize = 1000
+private val BurstOverMs: u64 = 250
+
+// `watch_tree`'s changes, queued for the one task that takes them.
+struct DirectoryFeed
+    // The directory as the program wrote it.
+    private dir: string
+    private tree: Option[&libuv.TreeWatch]
+    private again: &libuv.Timer
+
+    // What has come and not been taken, the first of it at `at`.
+    private queue: Buf[TreeNews]
+    private at: usize
+    private waiter: Option[&Fn() -> unit]
+    private closed: bool
+
+    // How many changes have come since the tree was last looked at whole, and whether it is about to be.
+    private burst: usize
+    private looking: bool
+
+    // The failures already told of. The same one is met again at every directory it stops.
+    private told: Buf[i32]
+
+    private push(*self, n: TreeNews)
+        self.queue.push(n)
+        self.wake()
+
+    private wake(*self)
+        self.waiter.take() match
+            Some(w) -> w()
+            None -> ()
+
+    private arm(*self, w: &Fn() -> unit)
+        if self.closed || self.at < self.queue.len() then w() else self.waiter = Some(w)
+
+    private take(*self) -> TreeNews
+        val n = self.queue[self.at]
+
+        self.at += 1
+
+        if self.at == self.queue.len()
+            self.queue.clear()
+            self.at = 0
+
+        n
+    end take
+
+    private shut(*self)
+        if self.closed then return
+
+        self.closed = true
+        self.queue.clear()
+        self.at = 0
+
+        self.tree match
+            Some(t) -> t.close()
+            None -> ()
+
+        self.tree = None
+        self.again.close()
+        self.wake()
+    end shut
+end DirectoryFeed
+
+impl Drop for DirectoryFeed
+    drop(self)
+        if !self.closed
+            self.tree match
+                Some(t) -> t.close()
+                None -> ()
+
+            self.again.close()
+
+// Start watching `dir` and everything under it. `per_directory` is which source, a parameter so that a
+// test on macOS can ask for the other one.
+open_tree(io: &uv.Uv, dir: string, per_directory: bool = os() != MacOS) -> Result[TreeFeed, string]
+    if !per_directory
+        return io.watch(dir, true) match
+            Err(e) -> Err(s"${e}")
+            Ok(w) -> Ok(Whole(w))
+
+    val lp = io.on_loop()
+
+    // uv_timer_init only records the handle on the loop; it has no failure to answer.
+    val again = libuv.timer(lp).expect("a timer on an initialised loop")
+    var d: &DirectoryFeed = DirectoryFeed(dir, None, again, buf(), 0, None, false, 0, false, buf())
+
+    // **Weak**, or the tree and the feed would hold each other for ever.
+    val held: weak DirectoryFeed = d
+
+    libuv.watch_tree(dir, (r) -> held.get() match
+        Some(it) -> tree_said(it, r)
+        None -> (), lp) match
+        Err(e) -> return Err(unwatched_because(e))
+        Ok(t) -> d.tree = Some(t)
+
+    Ok(PerDirectory(d))
+end open_tree
+
+// The next thing the tree has to say; `ECANCELED` once the feed is closed.
+async next_news(f: TreeFeed) -> Result[TreeNews, uv.Error]
+    f match
+        Whole(w) -> (await w.next()) match
+            Err(e) -> Err(e)
+            Ok(c) -> Ok(Heard(c.filename, c.renamed()))
+        PerDirectory(d) ->
+            while !d.closed && d.queue.is_empty() do await park((w) -> d.arm(w))
+
+            if d.closed then Err(libuv.Error(libuv.ECANCELED)) else Ok(d.take())
+end next_news
+
+// Stop watching. Nothing already queued is handed over, and a task waiting is woken.
+close_tree(f: TreeFeed) = f match
+    Whole(w) -> w.close()
+    PerDirectory(d) -> d.shut()
+
+// The directory watched, as it was given.
+tree_path(f: TreeFeed) -> Option[string] = f match
+    Whole(w) -> w.path().ok()
+    PerDirectory(d) -> Some(d.dir)
+
+// `watch_tree` has something to report.
+private tree_said(d: &DirectoryFeed, r: Result[libuv.TreeChange, libuv.Error])
+    if d.closed then return
+
+    r match
+        Ok(change) ->
+            d.push(Heard(Some(change.path), change.kind != libuv.TreeChangeKind.Modified))
+            d.burst += 1
+
+            if d.burst >= BurstSize && !d.looking then look_again(d)
+
+        // **Under its own last name**, which is what FSEvents calls the watched directory.
+        Err(e) if e.code == libuv.ENOENT ->
+            val name = d.tree match
+                Some(t) -> last_name(t.path())
+                None -> last_name(d.dir)
+
+            d.push(Heard(Some(name), true))
+            d.push(Gone(gone_sentence(d.dir)))
+
+        Err(e) ->
+            for code in d.told
+                if code == e.code then return
+
+            d.told.push(e.code)
+            d.push(Partly(partly_sentence(d.dir, e)))
+end tree_said
+
+// Compare the whole tree with its snapshot once the burst has had time to end.
+private look_again(d: &DirectoryFeed)
+    val held: weak DirectoryFeed = d
+
+    d.looking = true
+
+    d.again.start(BurstOverMs, 0, () -> held.get() match
+        None -> ()
+        Some(it) ->
+            it.looking = false
+            it.burst = 0
+
+            it.tree match
+                Some(t) -> t.refresh()
+                None -> ()).expect("an open timer starts")
+end look_again
+
+// -- the sentences --------------------------------------------------------------------------------
+
+partly_sentence(dir: string, e: libuv.Error) -> string =
+    s"some of ${dir} is not being watched, and changes there will not be heard: ${unwatched_because(e)}"
+
+gone_sentence(dir: string) -> string =
+    s"${dir} has gone, and nothing more will be heard from it -- watch it again once it is back"
+
+// Why a directory could not be watched, and what to do about it where there is something to do.
+unwatched_because(e: libuv.Error) -> string
+    if e.code == libuv.ENOSPC then return NoWatchesLeft
+    if e.code == libuv.EMFILE then return NoWatchersLeft
+    if e.code == libuv.EACCES then return NotReadable
+
+    s"${e}"
+
+val NoWatchesLeft: string =
+    "the limit on watched directories has been reached -- raise it with `sudo sysctl fs.inotify.max_user_watches=524288`, then start the program again"
+
+val NoWatchersLeft: string =
+    "the limit on watchers or on open files has been reached -- raise it with `sudo sysctl fs.inotify.max_user_instances=512` or `ulimit -n 4096`, then start the program again"
+
+val NotReadable: string =
+    "a directory in it may not be read -- give this user permission to read it, then start the program again"
+
+private last_name(p: string) -> string
+    val parts = p.split("/")
+
+    parts[parts.len - 1]

@@ -1,5 +1,6 @@
 module dev.slatelang.slate
 
+import dev.slatelang.slate.tree.{TreeFeed, TreeNews, close_tree, next_news, open_tree}
 import sh.sysl.kairos
 import sh.sysl.kairos.uv
 import sh.sysl.kairos.uv.{Process, Signals, Stdio}
@@ -7,7 +8,6 @@ import sh.sysl.libuv
 import sysl.buf.{Buf, buf}
 import sysl.fs.read_bytes
 import sysl.time.millis
-import sysl.{os, MacOS}
 import sysl.text.{Search, from_utf8_unchecked, parse_long}
 
 // `slate run --watch <program.sl> [arguments]` -- run a program, and start it again when its sources
@@ -20,10 +20,8 @@ import sysl.text.{Search, from_utf8_unchecked, parse_long}
 // part is a kairos loop of its own: a task for the file system watcher, one for each signal, one for
 // the child's exit, and two timers.
 //
-// **The operating system says what changed; nothing is polled.** kairos's `io.watch` is FSEvents on macOS,
-// recursive over the whole project. inotify on Linux watches one directory at a time and libuv does
-// not walk the tree, so `--watch` refuses there rather than watching the top directory alone and
-// missing every edit below it.
+// **The operating system says what changed; nothing is polled.** The whole project is watched, and
+// `tree/feed.sysl` is how each platform does it.
 //
 // **A program that ends on its own is left ended.** A crash restarted at once would crash again at
 // once, in a loop that buries the first report under every later copy of it; the watcher says how
@@ -78,8 +76,8 @@ struct Watcher
 
     // **Every watcher is closed and every timer cancelled by `shut`**: a task waiting on a watcher
     // keeps the loop running, and so does a timer that has not rung. A `None` `files` is a watch
-    // that is over. Spelled through `uv.`, `Watch` being `signals.sysl`'s in this module.
-    files: Option[&uv.Watch]
+    // that is over.
+    files: Option[TreeFeed]
     settle: Option[kairos.Timer]
     grace: Option[kairos.Timer]
     child: Option[&Process]
@@ -95,6 +93,10 @@ struct Watcher
     // Ctrl-C was pressed: the child was asked to stop, and the watcher ends when it has.
     stopping: bool
 
+    // The watched directory has gone, so the program running is the last that will be started for a
+    // change: the watch is over when it ends.
+    gone: bool
+
     // How many times the program has been started.
     starts: usize
 
@@ -108,14 +110,6 @@ struct Watcher
 // **Asked before any manifest is looked for**, because a lone file has no project and watching one
 // must not depend on there being a `package.sl` above it.
 watch_command(args: []string, say: string -> unit) -> int
-    val here = os()
-
-    if here != MacOS
-        say("slate: `--watch` needs recursive file watching, which slate has on macOS only so far -- on this system it is not built yet")
-
-        return Failed
-    end if
-
     var i: usize = 3
     var grace = WatchGraceMs
 
@@ -211,9 +205,9 @@ private note_line(line: string)
 // runs `w.events`; it ends when the watch is over.
 begin_watch(plan: WatchPlan, tell: &Fn(string) -> unit, io: &uv.Uv) -> Result[&Watcher, string]
     var w: &Watcher = Watcher(plan, tell, io, kairos.event_loop(io), None, None, None, None, None, None, "",
-        false, false, 0, 0)
+        false, false, false, 0, 0)
 
-    val files = io.watch(plan.root, true) match
+    val files = open_tree(io, plan.root) match
         Err(e) -> return Err(s"slate: cannot watch ${plan.root}: ${e}")
         Ok(f) -> f
 
@@ -246,9 +240,9 @@ private async forwarding(w: &Watcher, s: &Signals)
             Err(_) -> return
 
 // The watched tree's changes, one at a time, until `shut` closes the watcher.
-private async hearing(w: &Watcher, files: &uv.Watch)
+private async hearing(w: &Watcher, files: TreeFeed)
     loop
-        val r = await files.next()
+        val r = await next_news(files)
 
         // **Closed by `shut`**: the wait ends with `ECANCELED`, which is the watch being over rather
         // than a failure to report.
@@ -280,17 +274,22 @@ stop_watch(w: &Watcher, signum: i32)
 end stop_watch
 
 // An event from the watched tree.
-private heard(w: &Watcher, r: Result[uv.FsChange, uv.Error])
+private heard(w: &Watcher, r: Result[TreeNews, uv.Error])
     if w.stopping then return
 
     r match
         Err(e) -> (w.tell)(s"slate: watching ${w.plan.root} failed: ${e}")
-        Ok(change) ->
-            // **A rename counts as a change**: on macOS an edit to a file made a moment ago can
-            // arrive as a rename, and an editor's save-by-rename is one anyway.
-            if !change.renamed() && !change.changed() then return
+        Ok(Partly(why)) -> (w.tell)(s"slate: ${why}")
+        Ok(Gone(why)) ->
+            (w.tell)(s"slate: ${why}")
+            w.gone = true
 
-            val name = change.filename.unwrap_or("")
+            if w.child.is_none() then shut(w)
+
+        // **A rename counts as a change**: on macOS an edit to a file made a moment ago can
+        // arrive as a rename, and an editor's save-by-rename is one anyway.
+        Ok(Heard(given, _)) ->
+            val name = given.unwrap_or("")
 
             if !watch_counts(name, w.plan.root, w.plan.cache) then return
 
@@ -376,6 +375,8 @@ private ended(w: &Watcher, st: i64, sig: i32)
     else if w.restarting
         w.restarting = false
         start_child(w)
+    else if w.gone
+        shut(w)
     else if sig != 0
         (w.tell)(s"slate: the program was stopped by signal ${sig} -- waiting for a change")
     else
@@ -386,7 +387,7 @@ end ended
 // the watch is over.
 private shut(w: &Watcher)
     w.files match
-        Some(f) -> f.close()
+        Some(f) -> close_tree(f)
         None -> ()
 
     cancelled(w, w.settle)

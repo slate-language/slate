@@ -1,17 +1,15 @@
 module dev.slatelang.slate
 
-import sh.sysl.kairos.uv
+import dev.slatelang.slate.tree.{TreeFeed, TreeNews, next_news, open_tree, tree_path}
 import sh.sysl.libuv
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.{os, MacOS}
 
 // `watch(dir, fn)` and `unwatch(id)` in `slate:fs` -- be told when something under a directory changes.
 //
 //     val w = watch("src", e -> print(e.kind, e.path))
 //
-// **The operating system says what changed; nothing is polled.** kairos's `io.watch` is FSEvents on
-// macOS, recursive over the whole tree, and every change arrives as a turn of the loop on which a
+// **The operating system says what changed; nothing is polled.** Every change arrives as a turn of the loop on which a
 // kairos task wakes and calls the program's function with `{ path, kind }`: the path relative to the
 // directory, and `"rename"` or `"change"` -- the two words libuv has, and node's two words too.
 //
@@ -31,17 +29,12 @@ import sysl.{os, MacOS}
 // holds the program's function where the mark phase reaches it, and `unwatch` is what gives it back.
 // A test that watches must unwatch, and one that forgets is told so by name (`leaked_since`).
 //
-// ## Linux, honestly
+// ## Where the changes come from
 //
-// **inotify watches one directory at a time and libuv does not walk the tree**, so a recursive watch
-// there would silently miss every edit below the top level. `watch` answers an error result off macOS
-// instead, which is `slate run --watch`'s rule for the same reason, and the JavaScript back end says
-// the same sentence so that one program behaves one way on either host.
-
-// The sentence a platform without a recursive watcher is answered with. Not `private`: the
-// JavaScript back end's twin in `js_rt_host_io.sysl` is checked against it.
-val TreeWatchUnavailable: string =
-    "watching a directory tree needs macOS's FSEvents, and inotify on this platform watches one directory at a time"
+// `tree/feed.sysl`: FSEvents on macOS, and a watcher per directory everywhere else. **That second one
+// can lose part of the tree** -- a limit on watches, a directory that may not be read -- and the
+// program is told so with an event of a third kind, `{ path: null, kind: "error", error }`, whose
+// `error` says what to do. macOS has nothing to say it about.
 
 // `watch(dir, fn)` -- call `fn(event)` for every change under `dir`, until `unwatch(id)`.
 //
@@ -66,9 +59,7 @@ do_watch(args: Args, at: Span) -> Step
         Err(e) -> return Ok(err_value(s"cannot watch ${dir}: ${e}"))
         Ok(st) -> if !st.is_dir() then return Ok(err_value(s"cannot watch ${dir}: it is not a directory"))
 
-    if os() != MacOS then return Ok(err_value(s"cannot watch ${dir}: ${TreeWatchUnavailable}"))
-
-    current().io.watch(dir, true) match
+    open_tree(current().io, dir) match
         Err(e) -> Ok(err_value(s"cannot watch ${dir}: ${e}"))
         Ok(w) ->
             val id = claim(Pending(cb, Null, null, None, None, Some(w), true, true, 0, 0))
@@ -83,13 +74,14 @@ end do_watch
 
 // Every change the watcher reports, until its slot is given back.
 //
-// **It ends three ways and each is a `return`**: the slot given back (`unwatch`, a test's leak
+// **It ends four ways and each is a `return`**: the slot given back (`unwatch`, a test's leak
 // check, a reset), which closes the watcher and wakes this with `ECANCELED`; the program that
-// started it having ended, which the stamp says; and a failure the backend reports, after which the
-// watcher is given back too -- a watcher that can say nothing more is no reason to keep running.
-private async file_changes(w: &uv.Watch, id: usize, gen: usize, stamp: usize)
+// started it having ended, which the stamp says; a failure the backend reports; and the watched
+// directory itself having gone. After either of the last two the watcher is given back too -- a watcher
+// that can say nothing more is no reason to keep running.
+private async file_changes(w: TreeFeed, id: usize, gen: usize, stamp: usize)
     loop
-        val got = await w.next()
+        val got = await next_news(w)
 
         if !same_run(stamp) || !holds(id, gen) then return
 
@@ -97,15 +89,22 @@ private async file_changes(w: &uv.Watch, id: usize, gen: usize, stamp: usize)
             Err(_) ->
                 surrender(id)
                 return
-            Ok(change) -> heard_change(id, change)
+            Ok(Heard(name, renamed)) -> heard_change(id, name, if renamed then "rename" else "change", None)
+            Ok(Partly(why)) -> heard_change(id, None, "error", Some(why))
+            Ok(Gone(why)) ->
+                heard_change(id, None, "error", Some(why))
+
+                // The program may have stopped it from inside that very call.
+                if holds(id, gen) then surrender(id)
+                return
 end file_changes
 
-// Call the program's function with one change.
+// Call the program's function with one change, or with why there may be changes it is not told of.
 //
 // **A fault inside it stops the program**, as one inside a timer callback or a signal handler does.
 // Nothing here is a root but what is held: the function is held before the event is built, and the
 // event before it is handed over.
-private heard_change(id: usize, change: uv.FsChange)
+private heard_change(id: usize, name: Option[string], kind: string, error: Option[string])
     val cb = current().pending[id].callback
     val mark = root_mark()
 
@@ -116,12 +115,16 @@ private heard_change(id: usize, change: uv.FsChange)
     hold(Object(o))
 
     // **`null` where the platform did not say which entry it was**, which libuv allows.
-    val named = change.filename match
+    val named = name match
         Some(n) -> str_value(n)
         None -> Null
 
     obj_put_name(o, "path", named)
-    obj_put_name(o, "kind", str_value(if change.renamed() then "rename" else "change"))
+    obj_put_name(o, "kind", str_value(kind))
+
+    error match
+        Some(e) -> obj_put_name(o, "error", str_value(e))
+        None -> ()
 
     var given: Buf[Value] = buf()
 
@@ -155,10 +158,10 @@ end do_unwatch
 // What a watcher left open is called in a test's leak report.
 //
 // Not `private`: `leak_description` in `event.sysl` names it.
-watcher_description(w: &uv.Watch) -> string
-    w.path() match
-        Ok(p) -> s"a file watcher on ${p}"
-        Err(_) -> "a file watcher"
+watcher_description(w: TreeFeed) -> string
+    tree_path(w) match
+        Some(p) -> s"a file watcher on ${p}"
+        None -> "a file watcher"
 
 // `watchCounts(name, root)` -- whether a change to `name`, relative to the watched `root`, is one
 // `slate run --watch` would restart for.

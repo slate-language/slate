@@ -193,7 +193,10 @@ dimmed line on stderr says which file did it.
 the edit that fixes it rather than starting the same crash again in a loop. **Ctrl-C stops both**, and
 `slate` exits with the program's status.
 
-Recursive watching is macOS's for now; on another system `--watch` says so and runs nothing.
+**On Linux each directory takes a watch of its own**, and where the system has none left, or a directory
+may not be read, a line on stderr says which of the two it was and what to do. A project that cannot be
+watched whole when it starts is not run. Where the project's directory is itself removed, the program
+running is left to end, and `--watch` ends with it.
 
 ## Developing a web app
 
@@ -236,8 +239,7 @@ on as it arrives; and a WebSocket upgrade is piped through. **An HTML page is th
 adding a small script before `</body>` that listens on `/__slate/dev`; its length is worked out again.
 The server's own output is printed as it arrives.
 
-**Ctrl-C stops the server and then the proxy.** Like `--watch`, it is macOS's for now; on another
-system `slate dev` says so and runs nothing.
+**Ctrl-C stops the server and then the proxy.**
 
 ## Starting a project
 
