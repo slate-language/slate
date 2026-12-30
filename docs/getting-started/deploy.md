@@ -13,10 +13,25 @@ Linux box.
 
 ## Installing
 
-**There is no prebuilt Linux binary and no Linux formula as of 0.2.0.** The releases carry macOS binaries only, and Linux
-builds return once sysl publishes Linux builds. Until then, build slate from source on the box, which is a
-clone and one command given [sysl](https://sysl.sh) installed (see the README's *Installing*). A bare
-container image also wants `tzdata`, which `zone(...)` reads from and any real installation already has.
+Each [release](https://github.com/slate-language/slate/releases) has a tarball for x86-64 and one for
+arm64, holding one file, `bin/slate`. Put it on the path, with `VERSION` the release you want:
+
+```sh
+VERSION=0.7.0
+ARCH=$(uname -m | sed 's/aarch64/arm64/')
+curl -fsSLO https://github.com/slate-language/slate/releases/download/v$VERSION/slate-$VERSION-linux-$ARCH.tar.gz
+tar -xzf slate-$VERSION-linux-$ARCH.tar.gz
+sudo install bin/slate /usr/local/bin/slate
+slate --version
+```
+
+**It needs glibc 2.35 or newer and no other library**: Ubuntu 22.04, Debian 12, and anything later. OpenSSL
+is part of the binary, so an upgrade of the system's does not reach it; a new slate does.
+
+A bare container image also wants two packages that any real installation already has: `ca-certificates`,
+which `https` checks a server against, and `tzdata`, which `zone(...)` reads.
+
+`brew install slate-language/tap/slate` works on Linux too, where the machine has Homebrew.
 
 ## A program that uses every core
 
@@ -77,7 +92,7 @@ ExecReload=/bin/kill -HUP $MAINPID
 WantedBy=multi-user.target
 ```
 
-`ExecStart` is the path of the `slate` binary you built, `/usr/local/bin/slate` here. **`TimeoutStopSec` should be a little longer
+`ExecStart` is the path of the `slate` binary, `/usr/local/bin/slate` here. **`TimeoutStopSec` should be a little longer
 than `cluster`'s own `drainMillis`** (ten seconds by default) — systemd sends `SIGKILL` at the timeout
 whether or not the drain finished, so a shorter one can cut off a worker that was still finishing a
 slow request.

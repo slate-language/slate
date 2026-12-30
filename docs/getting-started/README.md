@@ -29,14 +29,12 @@ refused with *"Refusing to load formula … from untrusted tap"*, the answer is 
 brew trust slate-language/tap
 ```
 
-**macOS on Apple silicon is the only build there is today, and that is worth saying plainly rather
-than finding out.** sysl — the language slate is written in — does not cross-compile, so a Linux
-binary has to be built on Linux and nothing does that yet; the formula names the one platform it has
-rather than offering an install that cannot run.
+**There is a build for macOS on Apple silicon, and for Linux on x86-64 and arm64.** The Linux ones need
+glibc 2.35 or newer: Ubuntu 22.04, Debian 12, and anything later.
 
 The tarball attached to each [GitHub release](https://github.com/slate-language/slate/releases) is
-the fallback where brew is not wanted — it is `bin/slate` and nothing beside it, the standard modules
-being compiled into the executable. Anywhere else, build it from source, which is a clone and one
+the way where brew is not wanted — it is `bin/slate` and nothing beside it, the standard modules
+being compiled into the executable. [Deploy to Linux](deploy.md#installing) has the commands. Anywhere else, build it from source, which is a clone and one
 command given [sysl](https://sysl.sh) installed:
 
 ```sh

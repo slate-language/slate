@@ -31,16 +31,17 @@ the framework and the program, with no bundler and nothing to install.
 
 ## Installing
 
-On macOS, Apple silicon:
+On macOS (Apple silicon) and on Linux (x86-64 and arm64), with Homebrew:
 
 ```
 brew tap slate-language/tap
 brew install slate
 ```
 
-macOS on Apple silicon is the only platform with a prebuilt binary: the tarball on each
-[release](https://github.com/slate-language/slate/releases) is `bin/slate` for it, and the formula installs
-that. Linux builds return once sysl publishes Linux builds.
+Without Homebrew, each [release](https://github.com/slate-language/slate/releases) has a tarball for each
+of the three that holds `bin/slate` and nothing it needs beside it. The Linux ones want glibc 2.35 or
+newer, which is Ubuntu 22.04, Debian 12 and anything later. [Deploy to Linux](docs/getting-started/deploy.md)
+is the whole of it on a server.
 
 Anywhere else, build it from source — a clone and one command, given [sysl](https://sysl.sh) installed.
 
