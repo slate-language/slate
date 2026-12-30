@@ -176,12 +176,13 @@ private actor_body(box: &sync ActorBox, lp: &libuv.Loop)
 
             actor_serve(box, lp)
         Some(why) ->
-            v.actor_fault = why
+            v.actor_fault = Some(why)
             note_start_fault(box, why)
 
     // **An actor's own children are stopped and JOINED here**, this VM never being `reset`: a thread
     // nobody joins is a body leaked, and a grandchild's is nobody else's to wait for. An actor that was
-    // never made has nobody to ask its children anything, so they are ended where they are.
+    // never made has nobody to ask its children anything, so they are ended where they are, and one that
+    // faulted is a run being ended, which ends its own.
     stop_spawned_actors(failed.is_some())
     run_down(failed.is_some())
 
@@ -308,17 +309,17 @@ end loop_args
 // nothing of its own is outstanding, and no handler is still working out an answer. A drain written
 // against `outstanding` alone would end the moment the actor went idle.
 private actor_serve(box: &sync ActorBox, lp: &libuv.Loop)
-    loop
-        run_microtasks()
-        settle_actor_answers()
+    val v = current()
 
-        current().loop_fault match
-            Some(sig) ->
-                current().actor_fault = signal_message(sig)
-                current().actor_fault_file = signal_file(sig)
-                current().actor_fault_at = signal_span(sig)
-                current().loop_fault = None
-                stop_this_actor(box)
+    loop
+        // What the last turn ran may have faulted, and nothing of the program runs after that.
+        if v.loop_fault.is_none() then run_microtasks()
+
+        // An answer that was ready before a fault is still given.
+        if !halted(v) then settle_actor_answers()
+
+        v.loop_fault.take() match
+            Some(sig) -> die_of(box, sig)
             None -> ()
 
         if actor_is_finished(box) then break
@@ -332,6 +333,25 @@ private stop_this_actor(box: &sync ActorBox)
     box.stopping = true
     box.lock.unlock()
 end stop_this_actor
+
+// End this actor with a fault, the first one raised being what it died of.
+//
+// **It ends as one its spawner has ended**: the cancel flag of its own VM is raised, so nothing more of
+// its program runs, the actors it spawned are ended, and what it has open is closed and not waited for.
+private die_of(box: &sync ActorBox, sig: Signal)
+    val v = current()
+
+    if v.actor_fault.is_none()
+        v.actor_fault = Some(signal_message(sig))
+        v.actor_fault_file = signal_file(sig)
+        v.actor_fault_at = signal_span(sig)
+
+    stop_this_actor(box)
+    v.steps.cancel.store(1u32)
+
+    // Read here, so that whatever the loop still has to run this turn stops at its first step.
+    halted(v)
+end die_of
 
 private actor_is_finished(box: &sync ActorBox) -> bool
     // Whatever is outstanding for an actor being ended is not waited for.
@@ -369,12 +389,14 @@ private announce_death(box: &sync ActorBox)
     box.halt = null
     box.turn.broadcast()
 
-    if why != ""
-        var encoded: Buf[u8] = buf()
+    why match
+        Some(said) ->
+            var encoded: Buf[u8] = buf()
 
-        put_fault(&encoded, why, fault_file, fault_at)
-        box.death = block_of(encoded)
-        box.death_len = encoded.len()
+            put_fault(&encoded, said, fault_file, fault_at)
+            box.death = block_of(encoded)
+            box.death_len = encoded.len()
+        None -> ()
 
     val id = box.id
     val gen = box.gen
@@ -385,7 +407,8 @@ private announce_death(box: &sync ActorBox)
 
     put_usize(&out, id)
     put_usize(&out, gen)
-    put_fault(&out, why, fault_file, fault_at)
+    put_usize(&out, if why.is_some() then 1 else 0)
+    put_fault(&out, why.unwrap_or(""), fault_file, fault_at)
 
     val everybody = actor_boxes_but(id)
 
@@ -489,6 +512,14 @@ drain_inbox(box: &sync ActorBox)
 end drain_inbox
 
 private take_note(box: &sync ActorBox, note: &sync ActorNote)
+    val v = current()
+
+    // **An actor that has faulted takes nothing more**, whatever it was sent before it did. What was asked
+    // of it is rejected by the news of its death.
+    if v.is_actor && (v.actor_fault.is_some() || v.loop_fault.is_some())
+        drop_block(note.data)
+        return
+
     if note.kind == NoteStop
         stop_this_actor(box)
         drop_block(note.data)
@@ -515,7 +546,9 @@ private take_death(note: &sync ActorNote)
 
     val id = w.count()
     val gen = w.count()
-    val (why, fault_file, fault_at) = read_fault(&w)
+    val faulted = w.count() != 0
+    val (said, fault_file, fault_at) = read_fault(&w)
+    val why = if faulted then Some(said) else None
 
     val v = current()
 
@@ -627,14 +660,13 @@ private take_call(box: &sync ActorBox, note: &sync ActorNote)
             // pending `ask` is rejected with the fault and so is every other one, by the death
             // broadcast that follows -- both carrying the handler's own file and line rather than
             // this thread's.
-            val fault_file = signal_file(sig)
-            val fault_at = signal_span(sig)
+            //
+            // The sentence is read first and the caller told last: ended, a run has a sentence of its own,
+            // and by the time the caller hears of the fault nothing more can be asked of this actor.
+            val said = signal_message(sig)
 
-            reject_fault(note, signal_message(sig), fault_file, fault_at)
-            v.actor_fault = signal_message(sig)
-            v.actor_fault_file = fault_file
-            v.actor_fault_at = fault_at
-            stop_this_actor(box)
+            die_of(box, sig)
+            reject_fault(note, said, signal_file(sig), signal_span(sig))
         Ok(answer) -> keep_answer(note, answer)
 end take_call
 
