@@ -69,7 +69,12 @@ normalize_path(path: string) -> string = normalize(path)
 // **A bundled program's answer was recorded when the bundle was made** and is read back rather than
 // worked out, so the names inside a bundle can be short (`bundle.sysl`). Every caller -- the loader
 // twice, the compiler, the emitter -- comes through here, which is what makes that one rule.
+//
+// **Nor is a module a host handed over found by its path**: what the host was asked is written down with
+// what it answered, and the answer is the module's name (`supply.sysl`).
 resolve_import(importer: string, raw: string) -> string
+    if host_supplies(raw) then return supplied_name(importer, raw)
+
     if bundled()
         bundled_import(importer, raw) match
             Some(target) -> return target
@@ -165,6 +170,9 @@ struct Loaded
     // project at all, which is an ordinary thing for a single file to do.
     packages: Packages
 
+    // The files that did not parse, whose exports are only what was read before the mistake.
+    unread: Buf[usize] = buf()
+
     ok(self) -> bool = !self.report.has_errors()
 end Loaded
 
@@ -208,10 +216,12 @@ private unreadable_entry(entry: Source, why: string) -> Loaded
 end unreadable_entry
 
 private load_program_from(entry: Source) -> Loaded
-    val name = normalize_path(entry.name)
+    // **Kept as it was given where the host answers imports**, which is asked about them by this name.
+    val name = if current().beside.supply.on && entry.name != "" then entry.name else normalize_path(entry.name)
     var l = Loaded(buf(), buf(), report(), buf(), buf(), packages_for(name))
     var stack: Buf[string] = buf()
 
+    supply_program(name)
     load_file(&l, source(name, entry.bytes), &stack)
     check_exports(&l)
     l
@@ -290,6 +300,7 @@ private load_file(l: *Loaded, src: Source, stack: *Buf[string]) -> usize
     // its paths are as likely to be wreckage as not, so chasing them would bury the mistake that
     // actually happened under a list of files that were never really asked for.
     if !parsed.ok()
+        l.unread.push(me)
         l.order.push(me)
         return me
 
@@ -319,6 +330,10 @@ private take_import(l: *Loaded, me: usize, raw: string, path_at: Span, origin: O
         return
     end if
 
+    if origin == Origin.FromFile && host_supplies(raw)
+        take_supplied_module(l, me, raw, path_at, whole, stack)
+        return
+
     if refuse_file(l, me, raw, path_at) then return
 
     if origin == Origin.FromPackage
@@ -340,6 +355,33 @@ private take_import(l: *Loaded, me: usize, raw: string, path_at: Span, origin: O
 
     take_file(l, me, resolve_import(l.sources[me].name, raw), path_at, whole, stack)
 end take_import
+
+// Slate source a host hands over in place of a file: ask for it, refuse a cycle, and load it if it is new.
+private take_supplied_module(l: *Loaded, me: usize, raw: string, path_at: Span, whole: Span, stack: *Buf[string])
+    // The run is over, and has been said to be at the import that found it out.
+    if must_stop() then return
+
+    supplied_module(l.sources[me].name, raw, &l.sources, path_at) match
+        Missing(why) -> complain(l, me, path_at, why)
+        Over(why) ->
+            // **The unit has none of these files yet**, and numbers them after its own once it does
+            // (`add_program`).
+            current().steps.at = path_at
+            current().steps.src = running_unit().sources.len() + me
+            current().steps.placed = true
+            complain(l, me, path_at, why)
+        Ready(src) ->
+            if refuse_circle(l, me, src.name, whole, stack) then return
+            if source_named(l, src.name).is_none() then load_file(l, src, stack)
+end take_supplied_module
+
+// Complain about an import of a file that is waiting for this one, answering whether it is.
+private refuse_circle(l: *Loaded, me: usize, path: string, whole: Span, stack: *Buf[string]) -> bool
+    if !on_stack(stack, path) then return false
+
+    complain(l, me, whole, s"${cycle_text(stack, path)} -- a file cannot import something that is waiting for it, so one of the two has to give up what it needs from the other")
+    true
+end refuse_circle
 
 // Complain about an import from the disk where this program may have none, answering whether it did.
 // **Asked before the path is resolved**, so nothing the script wrote reaches the file system.
@@ -369,16 +411,14 @@ end refuse_file
 private take_builtin(l: *Loaded, me: usize, name: string, path_at: Span, whole: Span, stack: *Buf[string])
     val path = builtin_path(name)
 
-    if on_stack(stack, path)
-        complain(l, me, whole, s"${cycle_text(stack, path)} -- a file cannot import something that is waiting for it, so one of the two has to give up what it needs from the other")
-        return
-    end if
+    if refuse_circle(l, me, path, whole, stack) then return
 
-    // **Asked of the PROGRAM's imports and not of a module's**, `slate:jwt` standing on modules its
-    // host may have kept from the program. The program is source zero, a restricted one being a single
-    // file, so every other file here is slate's own. **Asked before "already read"**, a module that
+    // **Asked of the PROGRAM's imports and not of slate's own modules'**, `slate:jwt` standing on
+    // modules its host may have kept from the program. The program is source zero, whatever its host
+    // calls it, and every module its host handed over. **Asked before "already read"**, a module that
     // another brought in being no more the program's for that.
-    val refused = if me == 0 && builtin_module(name).is_some() then import_refused(name) else ""
+    val asked_by_program = me == 0 || !is_slate_module(l.sources[me].name)
+    val refused = if asked_by_program && builtin_module(name).is_some() then import_refused(name) else ""
 
     if refused != ""
         complain(l, me, path_at, refused)
@@ -421,11 +461,7 @@ end take_builtin
 
 // One file, wherever it was worked out from: refuse a cycle, and read it if it is new.
 private take_file(l: *Loaded, me: usize, path: string, path_at: Span, whole: Span, stack: *Buf[string])
-
-    if on_stack(stack, path)
-        complain(l, me, whole, s"${cycle_text(stack, path)} -- a file cannot import something that is waiting for it, so one of the two has to give up what it needs from the other")
-        return
-    end if
+    if refuse_circle(l, me, path, whole, stack) then return
 
     // Already read, and finished: two files importing the same third is ordinary, and it is read and
     // run once.
@@ -678,6 +714,9 @@ end cycle_text
 // **The compiler could leave this to run time and the message would be far worse.** A missing export
 // reaches the machine as an absent field, so the complaint would be about `undefined` being bound to
 // a name -- true, and about the wrong thing. Everything needed to say it properly is known here.
+//
+// **A file that did not parse is not judged**: it may well export the name further down, and the mistake
+// in it is the one thing to say.
 private check_exports(l: *Loaded)
     for me in 0..<l.programs.len()
         val prog = l.programs[me]
@@ -690,7 +729,7 @@ private check_exports(l: *Loaded)
                     val target = source_named(l, import_target(l, me, path, origin))
 
                     target match
-                        Some(other) -> check_names(l, me, st.span, path, names, l.programs[other])
+                        Some(other) -> if !holds_place(l.unread, other) then check_names(l, me, st.span, path, names, l.programs[other])
                         None -> ()
                 _ -> ()
 end check_exports

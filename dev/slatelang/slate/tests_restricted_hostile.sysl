@@ -2,7 +2,8 @@ module dev.slatelang.slate
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.text.{Search, cstring}
+import sysl.raw.ptr_cast
+import sysl.text.{Search, cstring, str_builder}
 
 // What somebody would write to get out of a restricted handle, or to take more of the host than they
 // were given (`restrict.sysl`).
@@ -270,3 +271,240 @@ A_HANDLE_STOPPED_WHILE_IT_IS_DERIVING_GOES_ON_WORKING() = watched(() ->
     embed_set_step_limit(h, 0)
     assert_eq(told(h, "print(1 + 1)"), "0|2")
     embed_free(h))
+
+// -- through the sources its host hands over ---------------------------------------------------------
+
+// What a module may import is what the program may, whoever wrote it.
+@test
+A_MODULE_A_HOST_HANDED_OVER_IS_HELD_TO_WHAT_THE_PROGRAM_IS() = watched(() ->
+    val of = given()
+
+    of.wanted.push("./fs.sl")
+    of.texts.push("import { readFileSync } from slate:fs\nexport val got = readFileSync(\"/etc/passwd\")")
+    of.wanted.push("./time.sl")
+    of.texts.push("import { now } from slate:time\nexport val got = now() != null")
+    of.wanted.push("./leak.sl")
+    of.texts.push("export val got = readFileSync(\"/etc/passwd\")")
+    of.wanted.push("./json.sl")
+    of.texts.push("import t from \"/etc/passwd\"\nexport val got = t")
+    of.wanted.push("./bundle.sl")
+    of.texts.push("#slate bundle 1\nslate:x 5\nprint")
+
+    val h = given_handle(of)
+
+    assert_eq(denied(h, "slate:time"), 0)
+
+    val fs = told(h, "import { got } from \"./fs.sl\"")
+    val time = told(h, "import { got } from \"./time.sl\"")
+
+    assert(fs.contains(refusal("slate:fs")) && fs.contains("./fs.sl:1:30"), fs)
+    assert(time.contains(refusal("slate:time")) && time.contains("./time.sl:1:21"), time)
+
+    // One of slate's own modules still stands on what the program was denied.
+    assert_eq(told(h, "import { sign } from slate:jwt\nprint(1)"), "0|1")
+
+    val leak = told(h, "import { got } from \"./leak.sl\"")
+    val json = told(h, "import { got } from \"./json.sl\"")
+
+    assert(leak.contains("`readFileSync` is not defined"), leak)
+    assert(json.contains("never a file or a package"), json)
+    assert(told(h, "import { got } from \"./bundle.sl\"").starts_with("1|"))
+    embed_free(h)
+
+    val open = given_handle(of)
+
+    assert_eq(allowed(open, "slate:fs"), 0)
+    assert(told(open, "import { got } from \"./fs.sl\"\nprint(got.ok)").starts_with("0|true"), "what it has been allowed it has")
+    embed_free(open))
+
+// A host with a module for every path, each importing the next.
+private endless(h: *Embedded, from: *const u8, from_len: usize, wanted: *const u8, len: usize, user: *u8)
+    val n: *u64 = ptr_cast(user)
+
+    *n += 1
+    give(h, s"m${*n}", s"import { x } from \"./${*n}.sl\"\nexport val x = 1")
+end endless
+
+// The same with nothing behind any of them.
+private wide(h: *Embedded, from: *const u8, from_len: usize, wanted: *const u8, len: usize, user: *u8)
+    val n: *u64 = ptr_cast(user)
+
+    *n += 1
+    give(h, s"m${*n}", "export val x = 1")
+end wide
+
+private huge(h: *Embedded, from: *const u8, from_len: usize, wanted: *const u8, len: usize, user: *u8)
+    val n: *u64 = ptr_cast(user)
+
+    give(h, "huge", s"// ${repeated("x", usize(*n))}\nexport val x = 1")
+
+private cancels(h: *Embedded, from: *const u8, from_len: usize, wanted: *const u8, len: usize, user: *u8)
+    val n: *u64 = ptr_cast(user)
+
+    *n += 1
+    if *n == 3 then embed_cancel(h)
+    give(h, s"m${*n}", s"import { x } from \"./${*n}.sl\"\nexport val x = 1")
+end cancels
+
+private asked_by(f: SourceCall, n: &u64, heap: usize, steps: u64) -> *Embedded
+    val h = embed_new_restricted(heap)
+
+    embed_set_step_limit(h, steps)
+    assert_eq(embed_sources(h, f, ptr_cast(&*n)), 0)
+    h
+end asked_by
+
+@test
+A_CHAIN_OF_IMPORTS_THAT_NEVER_ENDS_IS_REFUSED_WHERE_IT_STOPS() = watched(() ->
+    val n: &u64 = 0
+    val h = asked_by(&endless, n, 0, 0)
+    val got = told(h, "import { x } from \"./0.sl\"")
+
+    assert(got.contains("is at the end of a longer chain of imports than slate will follow"), got)
+    assert(*n > 24u64, s"${*n}")
+    assert_eq(embed_outcome(h), OutcomeFailed)
+    assert_eq(told(h, "print(6 * 7)"), "0|42")
+    embed_free(h))
+
+private many_imports(n: int) -> string
+    var out = str_builder()
+
+    for i in 0..<n
+        out.push(s"import { x as x${i} } from \"./${i}.sl\"\n")
+
+    out.push("print(\"all\")")
+    out.finish()
+end many_imports
+
+@test
+THE_STEP_LIMIT_COUNTS_WHAT_IS_LOADED_AND_STOPS_AT_THE_SAME_IMPORT_EVERY_TIME() = watched(() ->
+    val text = many_imports(200)
+    var first = ""
+
+    for i in 0..<3
+        val n: &u64 = 0
+        val h = asked_by(&wide, n, 0, 1000)
+        val got = told(h, text)
+
+        assert(got.contains("stopped after 1000 steps"), got)
+        assert(*n > 20u64 && *n < 80u64, s"${*n}")
+        assert_eq(embed_outcome(h), OutcomeStepLimit)
+
+        val here = s"${*n} ${got}"
+
+        if i == 0 then first = here
+        assert_eq(here, first)
+
+        // Nothing of it is left, and the handle goes on.
+        assert_eq(told(h, "print(6 * 7)"), "0|42")
+        embed_free(h)
+    end for
+
+    val n: &u64 = 0
+    val h = asked_by(&wide, n, 0, 100000)
+
+    assert_eq(told(h, text), "0|all")
+    embed_free(h))
+
+@test
+ONE_HUGE_SOURCE_IS_CHARGED_BEFORE_IT_IS_READ() = watched(() ->
+    val n: &u64 = 100000
+    val h = asked_by(&huge, n, 0, 50000)
+    val got = told(h, "import { x } from \"./h.sl\"\nprint(x)")
+
+    assert(got.contains("stopped after 50000 steps") && got.contains(":1:19"), got)
+    assert_eq(embed_outcome(h), OutcomeStepLimit)
+    embed_free(h)
+
+    val enough = asked_by(&huge, n, 0, 200000)
+
+    assert_eq(told(enough, "import { x } from \"./h.sl\"\nprint(x)"), "0|1")
+    embed_free(enough))
+
+@test
+A_SOURCE_COUNTS_AGAINST_THE_HEAP_AND_SO_DO_ALL_OF_THEM_TOGETHER() = watched(() ->
+    val n: &u64 = 2000000
+    val h = asked_by(&huge, n, 16777216, 0)
+    val got = told(h, "import { x } from \"./h.sl\"\nprint(x)")
+
+    assert(got.contains("this program has run out of memory") && got.contains(":1:19"), got)
+    assert_eq(embed_outcome(h), OutcomeOutOfMemory)
+    embed_free(h)
+
+    val small: &u64 = 0
+    val each = asked_by(&wide, small, 4194304, 0)
+    val all = told(each, many_imports(3000))
+
+    assert(all.contains("this program has run out of memory"), all)
+    assert(*small > 100u64 && *small < 1100u64, s"${*small}")
+    embed_free(each))
+
+@test
+A_CANCEL_THAT_COMES_WHILE_A_SOURCE_IS_BEING_FOUND_STOPS_THE_LOAD() = watched(() ->
+    val n: &u64 = 0
+    val h = asked_by(&cancels, n, 0, 0)
+    val got = told(h, "import { x } from \"./0.sl\"\nprint(x)")
+
+    assert(got.contains("this program was cancelled by its host"), got)
+    assert_eq(*n, 3u64)
+    assert_eq(embed_outcome(h), OutcomeCancelled)
+    assert_eq(told(h, "print(6 * 7)"), "0|42")
+    embed_free(h))
+
+// **An actor loads its modules again on its own thread, where the host's function is never called**, and
+// is as restricted there as what spawned it.
+@test
+AN_ACTOR_FROM_A_MODULE_HAS_WHAT_THE_HOST_ANSWERED_AND_NO_MORE() = watched(() ->
+    val of = given()
+
+    of.wanted.push("./worker.sl")
+    of.texts.push("import { base } from \"./base.sl\"\nexport actor Worker\n    var n = 0\n    on add(self, k) =\n        self.n += k + base\n        self.n")
+    of.wanted.push("./base.sl")
+    of.texts.push("export val base = 100")
+
+    val h = given_handle(of)
+
+    assert_eq(allowed(h, "slate:actor"), 0)
+    assert_eq(told(h, "import { spawn, ask } from slate:actor\nimport { Worker } from \"./worker.sl\"\nval w = spawn(Worker)\nprint(await ask(w.add, 1), await ask(w.add, 1))"), "0|101 202")
+
+    // Under the same name again, from a later program that imports something else, and with its host's
+    // answers changed.
+    of.texts[1] = "export val base = 5"
+    of.wanted.push("./other.sl")
+    of.texts.push("export val other = 1")
+    assert_eq(told(h, "import { other } from \"./other.sl\"\nactor Mine\n    on go(self) = ask(spawn(Worker).add, other)\nprint(await ask(spawn(Worker).add, 1), await ask(spawn(Mine).go))"), "0|101 101")
+    assert_eq(of.asked.len(), 3)
+
+    assert(told(h, "actor Out\n    on go(self) = readFileSync(\"/etc/passwd\")").starts_with("1|"))
+    embed_free(h))
+
+@test
+AN_ACTOR_IS_CHARGED_FOR_THE_MODULES_IT_LOADS() = watched(() ->
+    val of = given()
+
+    of.wanted.push("./worker.sl")
+    of.texts.push(s"// ${repeated("x", 4000)}\nexport actor Worker\n    on hi(self) = 1")
+
+    val h = given_handle(of)
+
+    assert_eq(allowed(h, "slate:actor"), 0)
+
+    // Enough for the spawner, which reads the module too, and for one actor; the second lot asks for
+    // what a third of the limit would not cover.
+    embed_set_step_limit(h, 20000)
+    assert_eq(told(h, "import { spawn, ask } from slate:actor\nimport { Worker } from \"./worker.sl\"\nprint(await ask(spawn(Worker).hi))"), "0|1")
+    embed_set_step_limit(h, 3000)
+
+    val got = told(h, "print(await ask(spawn(Worker).hi))")
+
+    assert(got.contains("stopped after 3000 steps"), got)
+    embed_free(h))
+
+private repeated(s: string, n: usize) -> string
+    var out = str_builder()
+
+    for _ in 0..<n
+        out.push(s)
+
+    out.finish()
+end repeated

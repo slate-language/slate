@@ -86,7 +86,7 @@ script: there is no `wheel`
 script: argument 1 should be a number, and is text
 EOF
 
-# The last two draw a report over several lines, and the page quotes only how it begins.
+# The next two draw a report over several lines, and the page quotes only how it begins.
 cat > page/4.txt <<'EOF'
 ran
 failed:
@@ -98,20 +98,25 @@ cat > page/5.txt <<'EOF'
 error: this program was cancelled by its host
 EOF
 
+cat > page/6.txt <<'EOF'
+script: 42
+lost.sl:1: lost.sl has nothing called ./lost.sl
+EOF
+
 programs=(page/*.sysl(N))
 
-if [ ${#programs} -ne 5 ]; then
-    echo "package-check: the embedding page has ${#programs} sysl programs, and this script knows what 5 print" >&2
+if [ ${#programs} -ne 6 ]; then
+    echo "package-check: the embedding page has ${#programs} sysl programs, and this script knows what 6 print" >&2
     exit 1
 fi
 
 libuv=$(grep -E '^ *libuv \{ git = ' "$root/sysl.hocon")
 
-for n in 1 2 3 4 5; do
+for n in 1 2 3 4 5 6; do
     mkdir "page/$n"
     cp "page/$n.sysl" "page/$n/main.sysl"
 
-    # The page says its last program depends on libuv as well.
+    # The page says its fifth program depends on libuv as well.
     if [ $n -eq 5 ]; then
         awk -v line="$libuv" '{ print } /^dependencies \{/ { print line }' sysl.hocon > "page/$n/sysl.hocon"
     else

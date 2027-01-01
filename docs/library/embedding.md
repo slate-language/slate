@@ -429,8 +429,9 @@ What a limit does and does not cover:
   charged for its iterations and `argon2` for its memory and its passes.
 - **A regular expression has a budget of its own**, which one search cannot pass, and is charged for the
   text it read; one that spends the whole budget is charged a million steps.
-- **Reading a program is not charged**: parsing and checking it takes time in proportion to its length,
-  so bound the length of a source you did not write.
+- **Reading the program you hand over is not charged**: parsing and checking it takes time that grows with
+  its length, so bound the length of a source you did not write. A module
+  [you supply](#supplying-what-a-script-imports) is charged a step for each byte.
 - **An actor runs on a thread of its own, under a copy of the limit** that lasts it for its whole life,
   so a program that may spawn actors may do that much work in each.
 - **Not charged**: what an SQLite query does inside the database, a synchronous file operation however
@@ -454,7 +455,7 @@ null where `slate_new` does.
 |---|---|---|
 | Globals | everything a program has without an import, `random`, timers and `sleep` included | `fetch` |
 | Modules | `slate:time`, `slate:regex`, `slate:url`, `slate:crypto`, `slate:jwt`, `slate:gzip`, `slate:brotli`, `slate:zstd` | every other built-in module |
-| From the disk | nothing | nothing: a `.sl` file, an asset, a package and a bundle are always refused |
+| From the disk | nothing | nothing: an asset, a package and a bundle are always refused, and a `.sl` import is refused unless [you supply its source](#supplying-what-a-script-imports) |
 
 **A module or global slate gains later is off** until slate lists it as one that only computes.
 
@@ -585,6 +586,72 @@ int main(void) {
 - **What it learns by computing.** The clock, the host's own time zone through `localZone`, and how long
   things take are all there unless you deny `slate:time`; timers cannot be denied.
 - **What it prints.** Every line reaches your function, however many there are.
+
+### Supplying what a script imports
+
+```c
+int32_t slate_sources(slate_vm * h,
+                      void (*f)(slate_vm *, const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *),
+                      uint8_t * user);
+int32_t slate_give_source(slate_vm * h, uint8_t * name, size_t name_len, uint8_t * text, size_t len);
+int32_t slate_refuse_source(slate_vm * h, uint8_t * why, size_t why_len);
+```
+
+A restricted program may import `.sl` modules that you hand it. `slate_sources(vm, f, user)` installs the
+function that is asked for them, by the rules of `slate_allow`: on a restricted handle, before its first
+run. `f` null refuses them all again.
+
+`f` is called as `f(vm, from, from_len, wanted, wanted_len, user)` for a quoted `.sl` import, in a program
+or in a module you supplied. `from` is the name of the source the import is in, and `wanted` is the path
+exactly as it is written there, unresolved. Neither is NUL-terminated, and both are good until `f`
+returns. Before it does, `f` calls one of two functions:
+
+- `slate_give_source(vm, name, name_len, text, len)` supplies the module.
+- `slate_refuse_source(vm, why, why_len)` says why there is none. The import fails with that sentence, at
+  its own line.
+
+**The bytes you give stay yours.** Each function copies them before it returns, so free or reuse them at
+once. Both answer `0`, or `1` with `slate_error` saying so where nothing is being asked for.
+
+This one is from `examples/embed/sources.c`:
+
+```c
+static void library(slate_vm *vm, const uint8_t *from, size_t from_len,
+                    const uint8_t *wanted, size_t len, uint8_t *user) {
+    (void)from; (void)from_len; (void)user;
+
+    if (len == 10 && memcmp(wanted, "./tools.sl", 10) == 0) {
+        const char *text = "export double(n) = n * 2";
+
+        slate_give_source(vm, (uint8_t *)"tools.sl", 8, (uint8_t *)text, strlen(text));
+    } else {
+        const char *why = "this program has only ./tools.sl to import";
+
+        slate_refuse_source(vm, (uint8_t *)why, strlen(why));
+    }
+}
+```
+
+- **The name is the module.** Two paths you answer with one name are one module, and a diagnostic calls
+  the module by it. Slate reads nothing into a name or a path: what exists, and what `./` means, are yours
+  to decide.
+- **A module is loaded once in a handle's life and keeps its state**, whichever programs import it. A
+  source that comes with a name the handle already has is not looked at. A program slate refuses leaves no
+  module behind it, so once you have put a source right it is asked for again.
+- **A name belongs to one source.** A program's own name may be answered only with that program's text, as
+  a file that has been run may be imported. Any other source under it fails the import, as do an empty
+  name, one that starts `slate:`, and a name or a source that is not UTF-8.
+- **A module is as restricted as the program**: `slate_allow` and `slate_deny` hold inside it, and a
+  built-in module never reaches `f`. Modules that import each other in a circle are refused.
+- **`f` is called while `slate_eval` loads the program**, before a line of it runs. It may not run
+  anything on the same handle: `slate_eval`, `slate_call`, `slate_pump` and `slate_run_until_idle` fail
+  inside it, and the import goes on. Another handle is free to use.
+- **`f` is never called from an actor's thread.** An actor is given a copy of the modules its programs
+  were answered with.
+- **The limits count what is loaded.** A module takes a step for each byte of its source, in each program
+  that imports it and in each actor, and holds 64 bytes of `heap_bytes` for each byte and 4 KiB beside. A
+  chain of modules importing one another is refused where the thread's stack would not hold it, a few
+  dozen long at least. A cancel is seen at the next import. Your function's own work is not counted.
 
 ## From a sysl program
 
@@ -813,6 +880,40 @@ end main
 This one's manifest depends on `github.com/sysl-lang/libuv` as well, which is where its thread comes
 from. It prints `error: this program was cancelled by its host`, with the line the script had reached.
 
+### Answering a script's imports
+
+```sysl
+import dev.slatelang.slate.host.restricted
+
+main()
+    val s = restricted().unwrap()
+
+    s.on_output(line -> println(s"script: ${line}"))
+    s.sources((from, wanted) ->
+        if wanted == "./tools.sl" then Ok(("tools.sl", "export double(n) = n * 2")) else Err(s"${from} has nothing called ${wanted}")).unwrap()
+
+    s.eval("main.sl", "import { double } from \"./tools.sl\"\nprint(double(21))").unwrap()
+
+    s.eval("lost.sl", "import { x } from \"./lost.sl\"") match
+        Ok(_) -> println("ran")
+        Err(why) -> println(s"${why.file}:${why.line}: ${why.sentence}")
+end main
+```
+
+prints
+
+```text
+script: 42
+lost.sl:1: lost.sl has nothing called ./lost.sl
+```
+
+`sources(f)` lets a restricted interpreter's scripts import `.sl` modules that `f` supplies, and has to
+come before the first run. `f` is given the name of the source the import is in and the path as it is
+written, and answers the module's name and its source, or an `Err` whose sentence is what the import
+fails with. [Supplying what a script imports](#supplying-what-a-script-imports) has the rules. `f` is
+kept as a defined function is, so it captures a `weak Slate` where it needs the interpreter; `eval`,
+`call`, `pump` and `run_until_idle` of the same interpreter fail inside it.
+
 ### An event loop of your own
 
 `set_manual_loop(true)` makes `eval` and `call` return at the first thing they would wait for, and
@@ -830,8 +931,8 @@ builds and runs it.
 - **64 handles may be live in one process.** `slate_new` answers null past that; a freed handle's
   slot is taken again.
 - **`heap_bytes` bounds what a program holds**, the contents of its strings, arrays and byte buffers
-  included, and with them its timers, its generators and waiting calls, its compiled patterns and the
-  working memory of every `argon2` it is waiting for. A call that would build something past the limit
+  included, and with them its timers, its generators and waiting calls, its compiled patterns, the
+  modules its host supplied and the working memory of every `argon2` it is waiting for. A call that would build something past the limit
   — `"x".repeat(2000000000)`, a range read into an array, the keys of a large map, a small stream that
   unpacks into a large one — is refused before it is built. While one value is being made, its working
   storage may briefly stand beside it, so leave the process some room above the limit.

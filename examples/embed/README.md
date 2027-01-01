@@ -4,7 +4,8 @@
 programs through it, and calls a slate function with values it made. The archive and its header come
 from `sysl build-c`. `untrusted.c` runs scripts it does not trust, each in a restricted handle with a
 heap limit, a step limit and a deadline (link it with `-lpthread` as well); `docs/library/embedding.md`
-§ Running a script you do not trust says what that does and does not protect a host from. The C API is
+§ Running a script you do not trust says what that does and does not protect a host from. `sources.c`
+supplies the modules such a script imports, out of its own memory. The C API is
 `dev/slatelang/slate/embed.sysl` and the `embed_*.sysl` files beside it, and the header they produce
 declares, among others:
 
@@ -56,11 +57,20 @@ int32_t slate_register(slate_vm * h, uint8_t * name, size_t name_len, slate_valu
 void slate_on_output(slate_vm * h, void (*f)(const uint8_t *, size_t, uint8_t *), uint8_t * user);
 ```
 
-The header spells the two callbacks as raw function-pointer types; named, they are
+and, for a host that supplies what a restricted script imports:
+
+```c
+int32_t slate_sources(slate_vm * h, void (*f)(slate_vm *, const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *), uint8_t * user);
+int32_t slate_give_source(slate_vm * h, uint8_t * name, size_t name_len, uint8_t * text, size_t len);
+int32_t slate_refuse_source(slate_vm * h, uint8_t * why, size_t why_len);
+```
+
+The header spells the three callbacks as raw function-pointer types; named, they are
 
 ```c
 typedef slate_value (*slate_host_fn)(slate_vm *vm, slate_value *argv, size_t argc, uint8_t *user);
 typedef void (*slate_output_fn)(const uint8_t *bytes, size_t len, uint8_t *user);
+typedef void (*slate_source_fn)(slate_vm *vm, const uint8_t *from, size_t from_len, const uint8_t *wanted, size_t wanted_len, uint8_t *user);
 ```
 
 `slate_new` makes an interpreter with a heap of its own (`0` takes the size `slate` itself uses);

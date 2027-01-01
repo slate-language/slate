@@ -1,0 +1,394 @@
+module dev.slatelang.slate
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{from_utf8, from_utf8_unchecked}
+
+// Where a restricted program's `.sl` imports come from when its host hands them over: the table of what
+// was answered, and the walk from an import to the module behind it. `embed_sources.sysl` is how a host
+// says it will, and `module.sysl` is what asks here in place of reading a file.
+//
+// **The host decides everything and slate decides nothing.** What the import says is handed over as it
+// is written, no path is joined or tidied, and no disk is touched; the host answers a NAME and a source,
+// and the name is the module from then on -- two spellings answered with one name are one module, and a
+// name the handle already has is the module it already has, whatever source came with it this time.
+//
+// **An answer is written down, and every later question is asked of the record.** The compiler works a
+// path out again from the two strings the loader had (`resolve_import`), and an actor loads the same
+// programs on a thread the host's function may never be called from (`scripts.sysl`).
+//
+// **A module the unit holds is the only copy of its source.** A program slate refuses leaves no module
+// behind it, and takes what was answered for it along, so the host is asked afresh once it has put the
+// source right.
+
+// What a host is asked: the name of the source the import is in, and the path as it is written there.
+// It answers the module's name and its source, or why there is none.
+type HostSources = &Fn(@keeps string, @keeps string) -> Result[(string, string), string]
+
+// One import, and the module it was answered with.
+struct Supplied
+    // The program that wrote it, by the place of its entry file among the unit's sources, or
+    // `InModule`. **A handle may be given any number of programs under one name**, and each asks for
+    // itself; a module is there once, and has asked once.
+    program: usize
+
+    from: string
+    wanted: string
+    name: string
+
+// What `Supplied.program` is where the import is in a module.
+const InModule: usize = 0xffffffff
+
+struct Supply
+    // Whether this VM's imports are its host's to answer. True in an actor of such a VM too, where
+    // `ask` is nothing and everything it may import came with it.
+    on: bool
+    ask: Option[HostSources]
+
+    answers: Buf[Supplied]
+
+    // Where in `answers` an import is, by `import_key`.
+    places: Map[string, usize]
+
+    // In an actor's VM, the sources its spawner sent.
+    sent: Buf[Source]
+
+    // What the modules held are taken to come to, which the heap's limit counts.
+    bytes: usize
+
+    // The program being loaded: its place, and the name it goes by.
+    program: usize
+    entry: string
+
+new_supply() -> Supply = Supply(false, None, buf(), map(), buf(), 0, 0, "")
+
+// What a module is taken to hold: so much whatever it says, and so much for each byte of it, the tree
+// and the code made from a source being many times its length.
+private const ModuleCell: usize = 4096
+private const ModuleByte: usize = 64
+
+// How many levels of source there has to be room for before one more module is begun. Every module in
+// a chain of imports waits on the native stack for the one it imports.
+private const LeastLevels: usize = 48
+
+private supply() -> *Supply = &current().beside.supply
+
+private import_key(program: usize, from: string, wanted: string) -> string =
+    s"${program}:${from.bytes.len}:${from}${wanted}"
+
+// **Inside one program its entry's name is the entry and nothing else**: a module answered under that
+// name closes a circle or is refused.
+private asker(s: *Supply, from: string) -> usize = if from == s.entry then s.program else InModule
+
+private answer_at(from: string, wanted: string) -> Option[string]
+    val s = supply()
+
+    s.places.get(import_key(asker(s, from), from, wanted)) match
+        Some(i) -> Some(s.answers[i].name)
+        None -> None
+end answer_at
+
+private note_answer_of(program: usize, from: string, wanted: string, name: string)
+    val s = supply()
+
+    s.places.put(import_key(program, from, wanted), s.answers.len())
+    s.answers.push(Supplied(program, from, wanted, name))
+
+// Whether the import `raw` is the host's to answer: slate source, on a VM whose host said it would.
+// **Everything else a quoted path may name is refused as it is without one** (`file_refused`).
+host_supplies(raw: string) -> bool = supply().on && ends_with_sl(raw)
+
+// The module an import the host was asked for turned out to be, or `""` where it was refused -- which
+// no module is called.
+//
+// Not `private`: `resolve_import` is the caller.
+supplied_name(from: string, wanted: string) -> string = answer_at(from, wanted).unwrap_or("")
+
+// -- one program after another ---------------------------------------------------------------------
+
+// How things stood before a program was loaded.
+struct SupplyMark
+    answers: usize
+    bytes: usize
+
+supply_mark() -> SupplyMark = SupplyMark(supply().answers.len(), supply().bytes)
+
+// Begin loading the program `name`, whose files will stand in the unit after those already there.
+supply_program(name: string)
+    val s = supply()
+
+    s.program = running_unit().sources.len()
+    s.entry = name
+
+// Forget what was answered since `mark`, the program that asked having been refused.
+forget_supplied(mark: SupplyMark)
+    val s = supply()
+
+    while s.answers.len() > mark.answers
+        val a = s.answers[s.answers.len() - 1]
+
+        s.places.remove(import_key(a.program, a.from, a.wanted))
+        s.answers.truncate(s.answers.len() - 1)
+
+    s.bytes = mark.bytes
+end forget_supplied
+
+// -- one import ------------------------------------------------------------------------------------
+
+// What came of asking for a module.
+enum Sourced
+    // It is this one.
+    Ready(src: Source)
+
+    // There is none, and why.
+    Missing(why: string)
+
+    // The run is over: its host's limit is spent, its cancel has come or its memory is gone.
+    Over(why: string)
+
+// The module the import `wanted`, in the file called `from`, stands for, `loaded` being the files the
+// program has so far: its entry, and every module met before this one. Looking through them is charged
+// for.
+//
+// **The run's limits are asked here**, loading having no step of the machine's in it: a step for each
+// byte of the source, and its room under the heap's limit, both before a line of it is read. The
+// counter is tripped first, so a cancel is seen by the very next import however much is left of it.
+supplied_module(from: string, wanted: string, loaded: *Buf[Source], at: Span) -> Sourced
+    charged(1 + loaded.len() / ValuesAStep, at) match
+        Some(why) -> return Over(why)
+        None -> ()
+
+    if source_depth() < LeastLevels
+        return Missing(s"`${wanted}` is at the end of a longer chain of imports than slate will follow -- each of them is waiting for the one it imports")
+
+    answer_at(from, wanted) match
+        Some(name) -> return known_module(name, loaded, at)
+        None -> ()
+
+    val s = supply()
+
+    val (name, text) = s.ask match
+        None -> return Missing(s"`${wanted}` did not come with this actor")
+        Some(ask) -> ask(from, wanted) match
+            Ok(got) -> got
+            Err("") -> return Missing(s"`${wanted}` was refused by the program running this script, without a reason")
+            Err(why) -> return Missing(why)
+
+    val wrong = unusable(wanted, name, text)
+
+    if wrong != "" then return Missing(wrong)
+
+    // **A program is a module under its own name**, as a file is that was run and is then imported. So
+    // its name may come back with the text it had, and with no other.
+    val program = if name == s.entry then Some(loaded[0]) else held_program(name)
+
+    program match
+        Some(p) if from_bytes(p) != text ->
+            return Missing(s"the program running this script called `${wanted}` `${name}`, which is the name of another program it ran -- a module needs a name of its own")
+        _ -> ()
+
+    note_answer_of(asker(s, from), from, wanted, name)
+
+    if in_hand(name, loaded).is_some() || held_source(name).is_some() then return known_module(name, loaded, at)
+
+    measured(source_of(name, text), at)
+end supplied_module
+
+// A module that has been answered before, here or where this actor was spawned.
+//
+// **One this program has met already costs nothing**, being read once. One an earlier program brought is
+// read again, though it is not run again, and is charged for as the reading it is.
+private known_module(name: string, loaded: *Buf[Source], at: Span) -> Sourced
+    in_hand(name, loaded) match
+        Some(src) -> return Ready(src)
+        None -> ()
+
+    held_source(name) match
+        Some(src) ->
+            return charged(src.bytes.len, at) match
+                Some(why) -> Over(why)
+                None -> Ready(src)
+        None -> ()
+
+    val s = supply()
+
+    for i in 0..<s.sent.len()
+        if s.sent[i].name == name then return measured(s.sent[i], at)
+
+    Missing(s"`${name}` did not come with this actor")
+end known_module
+
+private in_hand(name: string, loaded: *Buf[Source]) -> Option[Source]
+    for i in 0..<loaded.len()
+        if loaded[i].name == name then return Some(loaded[i])
+
+    None
+end in_hand
+
+// A source this VM has not had before: paid for, and counted from here on.
+private measured(src: Source, at: Span) -> Sourced
+    val s = supply()
+    val bytes = many(src.bytes.len + src.name.bytes.len, ModuleByte) + ModuleCell
+
+    room_still(beside_heap() + bytes, at) match
+        Err(sig) -> return Over(signal_message(sig))
+        Ok(_) -> ()
+
+    charged(src.bytes.len, at) match
+        Some(why) -> Over(why)
+        None ->
+            s.bytes += bytes
+            Ready(src)
+end measured
+
+private charged(n: usize, at: Span) -> Option[string]
+    trip(current())
+
+    work(n, at) match
+        Ok(_) -> None
+        Err(sig) -> Some(if halted(current()) then stop_sentence(current()) else signal_message(sig))
+end charged
+
+// What is wrong with an answer that names no module or holds no source, or `""`.
+private unusable(wanted: string, name: string, text: string) -> string
+    val host = s"the program running this script answered `${wanted}` with"
+
+    if name == "" then return s"${host} a module that has no name"
+    if !is_text(name) then return s"${host} a name that is not UTF-8 text"
+
+    // **What a name of that shape says is that slate wrote the module**, and such a one is handed
+    // every builtin there is.
+    if is_slate_module(name) then return s"${host} the name `${name}`, and only slate's own modules are called that"
+    if !is_text(text) then return s"${host} a source that is not UTF-8 text"
+
+    ""
+end unusable
+
+private is_text(s: string) -> bool = from_utf8(s.bytes).is_ok()
+
+private from_bytes(src: Source) -> string = from_utf8_unchecked(src.bytes)
+
+// The source of the module the unit holds under `name`, a program that has run being one.
+private held_source(name: string) -> Option[Source]
+    val u = running_unit()
+
+    held_at(name) match
+        Some(src) -> Some(u.sources[src])
+        None -> None
+end held_source
+
+// The same, where it is a program.
+private held_program(name: string) -> Option[Source]
+    val u = running_unit()
+
+    held_at(name) match
+        Some(src) ->
+            for i in 0..<u.scripts.each.len()
+                if u.scripts.each[i].first == src then return Some(u.sources[src])
+
+            None
+        None -> None
+end held_program
+
+// **The first of them**, which is the one an import of the name is compiled to read (`module_index`).
+private held_at(name: string) -> Option[usize]
+    val u = running_unit()
+
+    for i in 0..<u.module_paths.len()
+        if u.module_paths[i] == name then return Some(u.chunks[u.modules[i]].source)
+
+    None
+end held_at
+
+// -- an actor's --------------------------------------------------------------------------------------
+
+// Write down for an actor's thread what was answered to the programs in `sent`, given by their places
+// in the unit, and to every module; and the source of each module in any answer.
+//
+// Not `private`, and nor is `take_supplied`: `scripts.sysl` is the caller of both.
+put_supplied(out: *Buf[u8], sent: Buf[usize])
+    val s = supply()
+
+    put_usize(out, if s.on then 1 else 0)
+
+    if !s.on then return
+
+    var wanted: Buf[usize] = buf()
+    var names: Buf[string] = buf()
+    var seen: Map[string, usize] = map()
+
+    for i in 0..<s.answers.len()
+        val a = s.answers[i]
+
+        if a.program == InModule || holds_place(sent, a.program)
+            wanted.push(i)
+
+            if seen.get(a.name).is_none()
+                seen.put(a.name, i)
+                names.push(a.name)
+
+    put_usize(out, wanted.len())
+
+    for i in 0..<wanted.len()
+        val a = s.answers[wanted[i]]
+
+        // By its turn among the programs sent, the places being this unit's own.
+        put_usize(out, turn_of(sent, a.program))
+        put_text(out, a.from)
+        put_text(out, a.wanted)
+        put_text(out, a.name)
+
+    put_usize(out, names.len())
+
+    for i in 0..<names.len()
+        put_text(out, names[i])
+        put_text(out, held_source(names[i]) match
+            Some(src) -> from_bytes(src)
+            None -> "")
+end put_supplied
+
+// Not `private`: `module.sysl` looks for a file in a list of them with it.
+holds_place(places: Buf[usize], at: usize) -> bool = turn_of(places, at) != InModule
+
+private turn_of(places: Buf[usize], at: usize) -> usize
+    for i in 0..<places.len()
+        if places[i] == at then return i
+
+    InModule
+end turn_of
+
+// Read it back, answering what was answered to the programs, each with its turn in place of its place:
+// `supply_turn` gives a program its own as it is loaded.
+take_supplied(w: *Wire) -> Buf[Supplied]
+    var of_programs: Buf[Supplied] = buf()
+
+    if w.count() == 0 then return of_programs
+
+    val s = supply()
+
+    s.on = true
+
+    for _ in 0..<w.count()
+        val turn = w.count()
+        val from = w.text()
+        val wanted = w.text()
+        val name = w.text()
+
+        if turn == InModule then note_answer_of(InModule, from, wanted, name) else of_programs.push(Supplied(turn, from, wanted, name))
+
+    for _ in 0..<w.count()
+        val name = w.text()
+
+        s.sent.push(source_of(name, w.text()))
+
+    of_programs
+end take_supplied
+
+// Give the program about to be loaded, which was the `turn`th sent, what it was answered.
+supply_turn(answers: Buf[Supplied], turn: usize)
+    for i in 0..<answers.len()
+        val a = answers[i]
+
+        if a.program == turn then note_answer_of(running_unit().sources.len(), a.from, a.wanted, a.name)
+end supply_turn

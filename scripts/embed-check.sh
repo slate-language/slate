@@ -9,9 +9,9 @@
 #     scripts/embed-check.sh --prefix <dir>   build nothing: check a prefix a `--stage` made
 #
 # A prefix is what the `libslate` tarball holds: `lib/libslate.a`, `include/slate.h`, `LINK.txt` (the
-# two lines of advice build-c printed, verbatim), and `example/` -- `hello.c`, its README, and
-# `expected.txt`, what `hello` prints. `--prefix` is the release's check on a machine that did not
-# build the archive: it reads the link line out of `LINK.txt` and the answer out of `expected.txt`, so
+# two lines of advice build-c printed, verbatim), and `example/` -- `hello.c`, `untrusted.c`,
+# `sources.c`, a README, and what each of the three prints, `hello` in `expected.txt`. `--prefix` is the release's check on a machine that did not
+# build the archive: it reads the link line out of `LINK.txt` and the answer out of those files, so
 # both are the ones this script wrote and there is one copy of each.
 #
 # `tests_embed.sysl` drives the same functions in process; what it cannot see is the archive, the
@@ -45,7 +45,7 @@ if [[ $build == yes ]]; then
     # pkg-config modules' flags. A library it did not name is a defect in build-c, not something to add here.
     grep -E '^sysl: link this against:|pkg-config --libs ' "$work/build-c.log" > "$prefix/LINK.txt"
 
-    cp examples/embed/hello.c examples/embed/untrusted.c examples/embed/README.md "$prefix/example/"
+    cp examples/embed/hello.c examples/embed/untrusted.c examples/embed/sources.c examples/embed/README.md "$prefix/example/"
 
     cat > "$prefix/example/expected-untrusted.txt" <<EOF
 script: 14
@@ -54,6 +54,12 @@ failed
 too many steps
 took too long
 too much memory
+EOF
+
+    cat > "$prefix/example/expected-sources.txt" <<EOF
+42
+main.sl asks for ./none.sl
+error: this program has only ./tools.sl to import
 EOF
 
     cat > "$prefix/example/expected.txt" <<EOF
@@ -125,6 +131,16 @@ if ! grep -q 'slate:fs. is not allowed here' "$work/untrusted-err.txt"; then
     exit 1
 fi
 
+# The host that answers a script's imports itself. A diagnostic draws the line under its first, which is
+# not this check's to compare.
+clang "$prefix/example/sources.c" -I"$prefix/include" "$prefix/lib/libslate.a" ${=links} $(pkg-config --libs ${=pkgs}) -o "$work/sources"
+"$work/sources" | head -3 > "$work/sources.txt"
+
+if ! diff "$work/sources.txt" "$prefix/example/expected-sources.txt"; then
+    echo "embed-check: sources.c printed something else" >&2
+    exit 1
+fi
+
 # **The LTO form, which a release does not ship but a host may build**: `build-c --lto thin` writes a
 # bitcode archive, for a host linking with clang and lld that wants optimisation across the boundary.
 # It is built in scratch and never staged -- the tarball carries the native form -- and build-c must
@@ -169,6 +185,9 @@ done
 # The two host callbacks as the header spells them: a function-pointer parameter is `R (*name)(A)`,
 # which is the one spelling clang accepts.
 grep -hE 'slate_register|slate_on_output' "$prefix/include/slate.h" || true
+
+# The third, which is asked for what a restricted script imports, and the two functions it answers with.
+grep -hE 'slate_sources|slate_give_source|slate_refuse_source' "$prefix/include/slate.h" || true
 
 # The loop a host owns: the mode, the turn, the blocking drain, and the two things a `poll` reads.
 grep -hE 'slate_set_manual_loop|slate_pump|slate_run_until_idle|slate_loop_fd|slate_loop_timeout' "$prefix/include/slate.h" || true
