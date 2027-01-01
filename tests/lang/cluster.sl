@@ -37,6 +37,9 @@ shellWorker(extra) = (
 // The arm that publishes once this worker has been given its number.
 val publishesOnce = "    *'\"id\"'*) printf '{\"$cluster\":\"publish\",\"topic\":\"t\",\"value\":\"x\"}\\n' >&3 ;;\n"
 
+// What a worker publishes before it says hello.
+val saysItIsHere = "printf '{\"$cluster\":\"publish\",\"topic\":\"t\",\"value\":\"x\"}\\n' >&3\n"
+
 // The arm that answers a published value on ONE topic with a publish of its own.
 //
 // **It matches the topic and not the word `publish`**, and that is not fussiness: an arm answering
@@ -291,7 +294,7 @@ async A_ROLL_TELLS_THE_OLD_WORKER_TO_GO_ONLY_ONCE_ITS_REPLACEMENT_HAS_SAID_HELLO
     var exits = []
     var stop = null
 
-    val down = cluster({ workers: 1, exec: "/bin/sh", args: ["-c", shellWorker(publishesOnce)],
+    val down = cluster({ workers: 1, exec: "/bin/sh", args: ["-c", saysItIsHere + shellWorker("")],
         primary: sup ->
             stop = sup.shutdown
 
@@ -314,6 +317,7 @@ async A_ROLL_TELLS_THE_OLD_WORKER_TO_GO_ONLY_ONCE_ITS_REPLACEMENT_HAS_SAID_HELLO
     assert(rolled)
 
     // The replacement said hello before the old one was asked to leave.
+    // What is heard is on the channel ahead of its hello, so the supervisor has it before it asks.
     assertEq(second, 2)
 
     // The old worker was TOLD, not killed.
