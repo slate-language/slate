@@ -1,0 +1,144 @@
+module dev.slatelang.slate
+
+// A socket passed to another program in the JavaScript back end -- what `send(value, socket)` hands to
+// node's `child_process`, and when this program's own copy of the descriptor is closed. `channel.sysl`
+// is the interpreter's half. This block uses what `js_rt_process.sysl` declares, so it comes directly
+// after that one in `js_runtime`; it closes nothing and opens nothing.
+
+js_runtime_handover() -> string = raw"""
+        // A second descriptor for a listening handle, wrapped but not listening, so that nothing here
+        // accepts on it -- or `null` where the host has no way to make one. Opening `/dev/fd/N` is
+        // `dup` on macOS; Linux refuses it for a socket, and node has no call for it.
+        const duplicateOf = (h) => {
+            if (process.platform !== "darwin" || !(h.fd >= 0)) return null
+
+            let fd = -1
+
+            try {
+                fd = procHost.files.openSync("/dev/fd/" + h.fd, "r+")
+
+                const copy = new h.constructor(0)
+
+                if (copy.open(fd) === 0) return copy
+            } catch (e) {
+            }
+
+            if (fd >= 0) procHost.files.closeSync(fd)
+
+            return null
+        }
+
+        const letGo = (slot, crossing) => {
+            slot.crossings.delete(crossing)
+            if (slot.taken === crossing) slot.taken = null
+            crossing.close()
+        }
+
+        // Close what is still held of the sockets sent down a channel that has ended.
+        const letAllGo = (slot) => {
+            if (slot.crossings !== undefined) for (const c of [...slot.crossings]) letGo(slot, c)
+        }
+
+        // What `child_process` is handed in a socket's place: the handle alone, so that the program's own
+        // socket can be closed at the `send` whatever node does with the message.
+        //
+        // **node sends one handle at a time**, and a message sent before the last handle was acknowledged
+        // waits in its queue. It reads `_handle` only when the message's turn comes, so a socket closed
+        // in the meantime would cross as nothing.
+        //
+        // **A connection is node's from that moment**: node clears `_handle` and closes the handle at the
+        // acknowledgement. **A listener node never closes**, so it is closed here, at the same
+        // acknowledgement: macOS can shut down a socket whose only open copy is the one in flight. What
+        // is kept until then is a duplicate nothing accepts on. Without one the listener itself is
+        // closed as soon as the message is written, and until then goes on handing its connections to
+        // the function it was opened with.
+        const crossingFor = (slot, held) => {
+            const sockets = procHost.sockets
+            const sock = held.handle
+            const listener = sock instanceof sockets.Server
+
+            if (slot.crossings === undefined) {
+                slot.crossings = new Set()
+                slot.taken = null
+
+                // **Before node's own listener**, which answers an acknowledgement by sending the next
+                // handle in its queue.
+                slot.channel.prependListener("internalMessage", (m) => {
+                    if (slot.taken !== null && (m.cmd === "NODE_HANDLE_ACK" || m.cmd === "NODE_HANDLE_NACK"))
+                        letGo(slot, slot.taken)
+                })
+
+                // A channel that ends with a handle unacknowledged says nothing of its end, so a
+                // child's exit is heard as well.
+                slot.channel.on("disconnect", () => letAllGo(slot))
+                if (slot.child) slot.channel.on("exit", () => letAllGo(slot))
+            }
+
+            let handle = listener ? duplicateOf(sock._handle) : sock._handle
+            const crossing = { borrowed: listener && handle === null }
+
+            crossing.close = () => {
+                if (crossing.borrowed) sock.close()
+                else if (handle !== null) handle.close()
+
+                crossing.borrowed = false
+                handle = null
+            }
+
+            crossing.socket = Object.create((listener ? sockets.Server : sockets.Socket).prototype, {
+                setTimeout: { value: () => {} },
+                _handle: {
+                    get: () => {
+                        if (listener) slot.taken = crossing
+
+                        return crossing.borrowed ? sock._handle : handle
+                    },
+                    set: (h) => {
+                        handle = h
+                        slot.crossings.delete(crossing)
+                    }
+                }
+            })
+
+            slot.crossings.add(crossing)
+
+            return crossing
+        }
+
+        // One message with a socket beside it, and this program's own copy given up.
+        //
+        // **The copy is given up because what crossed is a duplicate**, so leaving both open would
+        // have two programs reading one connection and each seeing half of it.
+        const sendWithSocket = (slot, text, sock, isChild, why) => {
+            if (!(sock instanceof $.SSocket))
+                fault("`send` passes on a socket, and this is " + typeName(sock))
+
+            const refusal = handlesRefused(slot.peer, isChild)
+
+            if (refusal !== null) fault(refusal)
+
+            const held = socketOf(sock, "send")
+
+            if (!slot.open || slot.channel === null) return writeMessage(slot, text, null, why)
+
+            const stopped = stopReadingForHandover(held)
+            const crossing = crossingFor(slot, held)
+            const answer = writeMessage(slot, text, crossing.socket, why, (e) => {
+                if (crossing.borrowed || e) letGo(slot, crossing)
+            })
+
+            if (answer.getKey("ok") !== true) {
+                slot.crossings.delete(crossing)
+                if (held.handle instanceof procHost.sockets.Server && !crossing.borrowed) crossing.close()
+                if (stopped) restartReading(held)
+
+                return answer
+            }
+
+            if (!(held.handle instanceof procHost.sockets.Server)) held.handle._handle = null
+
+            dropSocket(sock.id, sock.gen, crossing.borrowed)
+
+            return answer
+        }
+    """
