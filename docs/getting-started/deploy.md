@@ -17,7 +17,7 @@ Each [release](https://github.com/slate-language/slate/releases) has a tarball f
 arm64, holding one file, `bin/slate`. Put it on the path, with `VERSION` the release you want:
 
 ```sh
-VERSION=0.7.0
+VERSION=0.8.0
 ARCH=$(uname -m | sed 's/aarch64/arm64/')
 curl -fsSLO https://github.com/slate-language/slate/releases/download/v$VERSION/slate-$VERSION-linux-$ARCH.tar.gz
 tar -xzf slate-$VERSION-linux-$ARCH.tar.gz
