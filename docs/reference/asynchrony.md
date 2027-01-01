@@ -134,6 +134,11 @@ ever await it, so its failure is final where it happens. That distinction is wha
 a **server**, which never settles and would otherwise hold the diagnostic for as long as the process
 lived — a fault in a coroutine that looks, from outside, exactly like a hang.
 
+**An `async` function given as a callback is such a call.** Nothing reads what a timer, a socket, a signal
+or a message handler answers, nor what `forEach` is handed back, so a fault in one stops the program when
+it happens, and `exit` leaves at once. A server that means to outlive a bad connection catches inside the
+handler.
+
 ## Making a promise
 
 | | |
