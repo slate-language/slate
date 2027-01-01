@@ -1,0 +1,364 @@
+module dev.slatelang.slate
+@tests
+
+import sh.sysl.libuv
+import sh.sysl.libuv.Handle
+import sh.sysl.libuv.Stream
+import sysl.buf.{Buf, buf}
+import sysl.fs.{remove_file, write_text}
+import sysl.text.from_utf8
+
+// The receipt a socket sent over a channel is owed, and the copy the sender holds until it comes
+// (`handover.sysl`). The suite is the supervisor, as it is in `tests_process.sysl`, and a `/bin/sh`
+// worker is the child where the program under test is the supervisor.
+
+private val Hello: string = "{\"$slate\":\"native\"}\r\n"
+private val Receipts: string = "{\"$slate\":\"receipts\"}\r\n"
+private val Received: string = "{\"$slate\":\"received\"}\r\n"
+
+private val Imports: string =
+    "import { channel, spawn, exit } from slate:process\n" +
+    "import { listen, connect, close, localPort } from slate:net\n"
+
+// What the program printed and what it wrote, run as the child of a supervisor that answers each
+// line it writes with `react`. A socket it sends is taken and closed as it arrives. `known` names
+// this process as a parent that sends receipts, as `spawn` does in a child's environment.
+private supervised(text: string, known: bool, react: &Fn(string, @keeps &libuv.Pipe) -> unit,
+                   failing: bool = false) -> (string, string)
+    val (ours, theirs) = ipc_end()
+
+    var wire: Buf[u8] = buf()
+    var half: Buf[u8] = buf()
+    val heard = wire
+    val line = half
+
+    ours.read_start((r) -> r match
+        Data(bytes) ->
+            while ours.pending_count() > 0
+                val into = libuv.tcp().expect("a socket to put it in")
+
+                ours.accept_pending(into).expect("the handle was there")
+                into.close()
+
+            for b in bytes
+                heard.push(b)
+
+                if b == 0x0au8
+                    val said = from_utf8(line.view()).unwrap_or("")
+
+                    line.clear()
+                    react(said, ours)
+                else
+                    line.push(b)
+        End -> ()
+        Failed(_) -> ()).expect("this side is read")
+
+    libuv.set_env(ChannelVariable, s"${theirs}").expect("the descriptor is named")
+    libuv.set_env(HostVariable, HostName).expect("the host is named")
+
+    if known then libuv.set_env(ReceiptsVariable, s"${libuv.parent_pid()}").expect("the parent is named")
+
+    val said = if failing then fails(Imports + text) else out(Imports + text)
+
+    libuv.unset_env(ChannelVariable).expect("the name is taken back")
+    libuv.unset_env(HostVariable).expect("the host name is taken back")
+    if known then libuv.unset_env(ReceiptsVariable).expect("the parent's name is taken back")
+
+    ours.close(() -> ())
+    libuv.default_loop().run(libuv.RUN_NOWAIT).expect("the close finishes")
+
+    (said, from_utf8(wire.view()).unwrap_or(""))
+end supervised
+
+private say(p: &libuv.Pipe, text: string)
+    p.write(text.bytes).expect("queued")
+
+// A program that sends up as many listeners as it is told to and then, for each `step` it is sent,
+// prints whether each port still answers.
+private passing_up(count: int) -> string =
+    "val ch = channel()\n" +
+    "val ports = []\n" +
+    "async look(m)\n" +
+    "    val open = []\n" +
+    "    for p in ports\n" +
+    "        val got = await connect(\"127.0.0.1\", p)\n" +
+    "        open.push(got.ok)\n" +
+    "        if got.ok then close(got.value)\n" +
+    "    print(m.step, open)\n" +
+    "    ch.send({ did: m.step })\n" +
+    "ch.onMessage(m -> if has(m, \"step\") then look(m) else print(m))\n" +
+    s"for i in 1..${count}\n" +
+    "    val server = listen(0, c -> print(\"accepted by the sender\"))\n" +
+    "    ports.push(localPort(server))\n" +
+    "    ch.send({ sent: i }, server)\n"
+
+@test
+SOCKETS_SENT_ARE_HELD_OPEN_AND_LET_GO_ONE_BY_ONE_AS_THEIR_RECEIPTS_COME()
+    // **The port answers although the supervisor has closed its copy and the program its socket**, which
+    // is the kept copy; and nothing in the sender accepts what it answers.
+    val (said, _) = supervised(passing_up(3), true, (line, p) ->
+        if line == "{\"sent\":3}" then say(p, "{\"step\": 1}\n")
+        if line == "{\"did\":1}" then say(p, Received + "{\"step\": 2}\n")
+        if line == "{\"did\":2}" then say(p, Received + Received + "{\"step\": 3}\n")
+        if line == "{\"did\":3}" then p.shutdown().expect("finished"))
+
+    assert_eq(said, "1 [true, true, true]\n2 [false, true, true]\n3 [false, false, false]")
+
+@test
+A_THOUSAND_SOCKETS_SENT_LEAVE_NO_DESCRIPTOR_BEHIND()
+    // Each listener is receipted as it comes, and the highest descriptor in use says how many were
+    // ever open at once.
+    val before = highest_descriptor()
+
+    val (said, _) = supervised(
+        "val ch = channel()\n" +
+        "var left = 1000\n" +
+        "next() =\n" +
+        "    left -= 1\n" +
+        "    ch.send({ sent: left }, listen(0, c -> close(c)))\n" +
+        "ch.onMessage(m -> next())\n" +
+        "next()\n", true, (line, p) ->
+        if line == "{\"sent\":0}"
+            assert(highest_descriptor() < before + 20, "the copies were closed as they were receipted")
+            p.shutdown().expect("finished")
+        else if line != Hello[0..<(Hello.bytes.len - 1)]
+            say(p, Received + "{}\n"))
+
+    assert_eq(said, "")
+
+// The number the next descriptor opened would be given, which is the lowest one free.
+private highest_descriptor() -> int
+    val (a, b) = libuv.socket_pair().expect("two descriptors")
+    val p = libuv.pipe().expect("a pipe")
+    val q = libuv.pipe().expect("a pipe")
+
+    p.open(a).expect("adopted")
+    q.open(b).expect("adopted")
+    p.close()
+    q.close()
+    int(if a > b then a else b)
+end highest_descriptor
+
+@test
+A_CHANNEL_THAT_ENDS_LETS_GO_OF_EVERY_SOCKET_IT_IS_OWED_A_RECEIPT_FOR()
+    val (said, _) = supervised(
+        "val ch = channel()\n" +
+        "val server = listen(0, c -> close(c))\n" +
+        "val port = localPort(server)\n" +
+        "ch.send({ sent: 1 }, server)\n" +
+        "async look() = print((await connect(\"127.0.0.1\", port)).ok)\n" +
+        "setTimeout(look, 200)\n", true, (line, p) ->
+        if line == "{\"sent\":1}" then p.shutdown().expect("finished"))
+
+    assert_eq(said, "false")
+
+@test
+A_PARENT_THAT_SENDS_NO_RECEIPTS_IS_WAITED_FOR_BY_NOTHING()
+    // An older slate names itself as the host and nothing more, so the copy goes with the write. What
+    // such a parent sends is a message whatever it looks like.
+    val (said, wire) = supervised(passing_up(1), false, (line, p) ->
+        if line == "{\"sent\":1}" then say(p, Received + "{\"step\": 1}\n")
+        if line == "{\"did\":1}" then p.shutdown().expect("finished"))
+
+    assert_eq(said, "{\"$slate\": \"received\"}\n1 [false]")
+    assert_eq(wire, Hello + "{\"sent\":1}\n{\"did\":1}\n")
+
+@test
+A_PARENTS_ID_LEFT_BY_A_GRANDPARENT_IS_NOT_TAKEN_FOR_THE_PARENTS()
+    libuv.set_env(ReceiptsVariable, "1").expect("another program is named")
+
+    val (said, _) = supervised(passing_up(1), false, (line, p) ->
+        if line == "{\"sent\":1}" then say(p, "{\"step\": 1}\n")
+        if line == "{\"did\":1}" then p.shutdown().expect("finished"))
+
+    libuv.unset_env(ReceiptsVariable).expect("the name is taken back")
+    assert_eq(said, "1 [false]")
+
+@test
+A_PARENT_THAT_SAYS_ON_THE_CHANNEL_THAT_IT_SENDS_RECEIPTS_IS_HELD_TO_IT()
+    // The first listener goes before the program knows, so its receipt must let go of nothing else.
+    val (said, _) = supervised(
+        "val ch = channel()\n" +
+        "val ports = []\n" +
+        "pass(n) =\n" +
+        "    val server = listen(0, c -> close(c))\n" +
+        "    ports.push(localPort(server))\n" +
+        "    ch.send({ sent: n }, server)\n" +
+        "async look(m)\n" +
+        "    val got = await connect(\"127.0.0.1\", ports[1])\n" +
+        "    print(m.step, got.ok)\n" +
+        "    if got.ok then close(got.value)\n" +
+        "    ch.send({ did: m.step })\n" +
+        "ch.onMessage(m -> if has(m, \"step\") then look(m) else pass(2))\n" +
+        "pass(1)\n", false, (line, p) ->
+        if line == "{\"sent\":1}" then say(p, Receipts + "{}\n")
+        if line == "{\"sent\":2}" then say(p, Received + "{\"step\": 1}\n")
+        if line == "{\"did\":1}" then say(p, Received + "{\"step\": 2}\n")
+        if line == "{\"did\":2}" then p.shutdown().expect("finished"))
+
+    assert_eq(said, "1 true\n2 false")
+
+@test
+A_MESSAGE_THAT_LOOKS_LIKE_A_CONTROL_LINE_IS_DELIVERED()
+    // `send` ends a line with the newline alone, and that is the whole of the difference.
+    val (said, _) = supervised(
+        "val ch = channel()\n" +
+        "ch.onMessage(m -> print(m))\n", true, (line, p) ->
+        if line + "\n" == Hello
+            say(p, "{\"$slate\":\"receipts\"}\n{\"$slate\":\"received\"}\n{\"$slate\":\"native\"}\n")
+            p.shutdown().expect("finished"))
+
+    assert_eq(said, "{\"$slate\": \"receipts\"}\n{\"$slate\": \"received\"}\n{\"$slate\": \"native\"}")
+
+// What a program that takes one connection writes, its parent having sent `before` first.
+private taken_after(before: string) -> string
+    val (server, client, conn) = connected_tcp()
+    val sent: &Option[unit] = None
+
+    val (said, wire) = supervised(
+        "val ch = channel()\n" +
+        "ch.onMessage((m, c) ->\n" +
+        "    print(m.n, c != null)\n" +
+        "    close(c))\n", false, (line, p) ->
+        if sent.is_none()
+            *sent = Some(())
+            say(p, before)
+            p.write_handle("{\"n\": 1}\n".bytes, conn, (r) -> r.expect("the handle was sent")).expect("queued")
+            p.shutdown().expect("finished"))
+
+    conn.close()
+    server.close()
+    client.close()
+    libuv.default_loop().run(libuv.RUN_NOWAIT).expect("the closes finish")
+    assert_eq(said, "1 true")
+    wire
+end taken_after
+
+@test
+A_SOCKET_TAKEN_IS_RECEIPTED_WHERE_THE_SENDER_UNDERSTANDS_ONE_AND_NOWHERE_ELSE()
+    assert_eq(taken_after(Receipts), Hello + Received)
+    assert_eq(taken_after(""), Hello)
+
+// How long a program that sends a listener up and ends by `ending` takes, in milliseconds, the
+// receipt coming `after` milliseconds later, or never where that is zero. The ending has to run no
+// more of the program, which has a timer and a handler waiting to print.
+private ended_after(ending: string, after: u64, failing: bool) -> (u64, string)
+    val clock = libuv.timer().expect("a timer")
+    val started: &Option[u64] = None
+
+    clock.unref()
+
+    val (said, _) = supervised(
+        "val ch = channel()\n" +
+        "ch.onMessage(m -> print(\"a message\"))\n" +
+        "setInterval(() -> print(\"a timer\"), 1)\n" +
+        "async later()\n" +
+        "    await sleep(5)\n" +
+        "    print(\"a coroutine\")\n" +
+        "later()\n" +
+        "ch.send({ sent: 1 }, listen(0, c -> close(c)))\n" +
+        ending + "\n", true, (line, p) ->
+        if line == "{\"sent\":1}"
+            *started = Some(libuv.hrtime())
+            say(p, "{\"n\": 1}\n")
+
+            if after > 0 then clock.start(after, 0u64, () -> say(p, Received)).expect("armed"), failing)
+
+    val took = started match
+        Some(t) -> (libuv.hrtime() - t) / 1000000
+        None -> 0u64
+
+    clock.close()
+    libuv.default_loop().run(libuv.RUN_NOWAIT).expect("the timer is given back")
+    (took, said)
+end ended_after
+
+@test
+A_PROGRAM_THAT_EXITS_WAITS_FOR_ITS_RECEIPT_AND_RUNS_NOTHING_MEANWHILE()
+    val (took, said) = ended_after("exit(0)", 200u64, false)
+
+    assert_eq(said, "")
+    assert(took >= 190 && took < 950, s"the receipt ended the wait: ${took} ms")
+
+@test
+A_PROGRAM_THAT_FAULTS_WAITS_FOR_ITS_RECEIPT_TOO()
+    val (took, said) = ended_after("throw \"no more\"", 200u64, true)
+
+    assert(said.contains("no more"), s"the fault is what is reported: ${said}")
+    assert(took >= 190 && took < 950, s"the receipt ended the wait: ${took} ms")
+
+@test
+A_PEER_THAT_NEVER_ANSWERS_HOLDS_AN_EXIT_FOR_A_SECOND_AND_NO_LONGER()
+    val (took, said) = ended_after("exit(0)", 0u64, false)
+
+    assert_eq(said, "")
+    assert(took >= 950 && took < 4000, s"the wait is bounded: ${took} ms")
+
+@test
+A_PEER_THAT_GOES_AWAY_ENDS_THE_WAIT_OF_AN_EXIT()
+    val gone: &Option[u64] = None
+
+    supervised("channel().send({ sent: 1 }, listen(0, c -> close(c)))\nexit(0)\n", true, (line, p) ->
+        if line == "{\"sent\":1}"
+            *gone = Some(libuv.hrtime())
+            p.shutdown().expect("finished"))
+
+    val took = (libuv.hrtime() - gone.expect("the listener came")) / 1000000
+
+    assert(took < 900, s"the end of the channel ended the wait: ${took} ms")
+
+// A supervisor hands a listener to a shell worker running `script`, and what comes back is how many
+// sockets it was owed a receipt for, each time that changed while the worker's channel was open.
+//
+// **The count and not the port**: a shell reads the message and not the descriptor beside it, which the
+// kernel may then keep.
+private owed_over(script: string) -> string
+    val file = probe_path("handover-worker")
+    val tick = libuv.timer().expect("a timer")
+
+    var history: Buf[usize] = buf()
+    val seen = history
+
+    tick.start(1u64, 1u64, () ->
+        val kids = current().children
+
+        if kids.len() == 1 && kids[0].live && kids[0].channel_open
+            val now = crossings(kids[0].handover)
+
+            if seen.len() == 0 || seen[seen.len() - 1] != now then seen.push(now)).expect("armed")
+
+    tick.unref()
+    write_text(file, script).unwrap()
+
+    val said = out(Imports +
+        s"val worker = spawn(\"/bin/sh\", [\"${file}\"], { ipc: true }).value\n" +
+        "worker.onMessage(m -> worker.send({ take: \"this\" }, listen(0, c -> close(c))))\n" +
+        "worker.onExit(gone -> print(gone.status))\n")
+
+    tick.close()
+    libuv.default_loop().run(libuv.RUN_NOWAIT).expect("the timer is given back")
+    _ = remove_file(file)
+
+    var line = said + ":"
+
+    for i in 0..<history.len() do line = line + s" ${history[i]}"
+
+    line
+end owed_over
+
+@test
+A_LISTENER_SENT_TO_A_CHILD_IS_OWED_A_RECEIPT_UNTIL_THE_CHILD_SENDS_ONE()
+    assert_eq(owed_over(
+        "sleep 0.1; printf '{\"$slate\":\"native\"}\\r\\n{\"ready\":1}\\n' >&3\n" +
+        "read answer <&3; read message <&3\n" +
+        "case \"$answer\" in *receipts*) ;; *) exit 1 ;; esac\n" +
+        "sleep 0.1; printf '{\"$slate\":\"received\"}\\r\\n' >&3; sleep 0.2\n"), "0: 0 1 0")
+
+@test
+A_CHILD_THAT_SENDS_NO_RECEIPTS_IS_TOLD_NOTHING_OF_THEM()
+    // The line an older slate opens with, and the first thing it reads back is the message.
+    assert_eq(owed_over(
+        "sleep 0.1; printf '{\"$slate\":\"native\"}\\n{\"ready\":1}\\n' >&3\n" +
+        "read message <&3\n" +
+        "case \"$message\" in *take*) ;; *) exit 1 ;; esac\n" +
+        "sleep 0.1\n"), "0: 0")

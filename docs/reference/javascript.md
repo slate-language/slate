@@ -703,6 +703,11 @@ environment as `SLATE_CHANNEL_HOST`; the child's comes back as the first line it
 fault naming both hosts — never a descriptor quietly dropped, which is what writing node's internal
 frames to a program that does not speak them would be.
 
+**Each host has its own receipt for a socket.** node acknowledges a handle over its channel; the
+interpreter writes a line for each socket it takes, to a program that has said it reads them. Until then
+the sender holds the socket open and uses it for nothing. On Linux node has no second descriptor to hold
+for a **listener**, which there is closed as soon as its message is written.
+
 **So a socket goes to a child that has already said something.** The child says it as soon as it calls
 `channel()`, and a worker signalling that it is ready is what a supervisor waits for anyway.
 

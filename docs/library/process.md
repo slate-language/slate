@@ -298,8 +298,14 @@ channel().onMessage((m, conn) ->
 ```
 
 - **The second argument is a connection — what `accept` gives a listener and what `connect` answers.**
-  It travels as a duplicate of the descriptor, so **the sending side's copy is closed once the message
+  It travels as a duplicate of the descriptor, so **the sending side's socket is closed once the message
   has gone**: two programs reading one connection would each see half of it. That is node's rule too.
+- **The sender holds the socket open until the other program says it has it.** Nothing is read from it or
+  accepted on it meanwhile, and a program never sees the receipts. So a connection the other program
+  closes at once ends for its client when the receipt has been read, and a program that calls `exit` or
+  faults straight after a `send` waits for its receipts: for **at most one second**, running none of its
+  own code, and not at all where nothing is owed or the channel has ended. Under `slate js` node
+  acknowledges a socket itself, and there `exit` does not wait.
 - **One message carries at most one connection**, and the message is what says what to do with it —
   which worker, which tenant, which protocol. `{}` is an ordinary payload where there is nothing to say.
 - **A socket may only be passed between two programs on the same host**, a descriptor crossing a Unix

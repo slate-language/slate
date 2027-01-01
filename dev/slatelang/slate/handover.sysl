@@ -1,0 +1,204 @@
+module dev.slatelang.slate
+
+import sh.sysl.kairos.uv.{ByteStream, Kept, Passing, Pipe}
+import sh.sysl.kairos.{PassMode, Until}
+import sh.sysl.libuv
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.time.micros
+
+// A socket on its way to another program -- the receipt each end of a channel sends for one, and the
+// copy the sender holds open until it comes. `channel.sysl` is the wire this goes over and
+// `js_rt_handover.sysl` the JavaScript back end's half, where node acknowledges a handle itself.
+//
+// **A descriptor in flight needs another copy open somewhere.** macOS can shut down a socket whose only
+// open copy is the one in flight, so a sender that closed its own as soon as the write ended would
+// now and then deliver a connection that reads end-of-file at once, or a listener whose every
+// connection does. The program's socket is closed when the write ends all the same; what is held is a
+// second descriptor that nothing reads from or accepts on (`Passing.keep`).
+//
+// ## The three control lines
+//
+// - The child's first line ends in a carriage return where it sends receipts and understands them.
+// - The parent answers that with `ReceiptsLine`, ahead of any socket it sends.
+// - Either end writes `ReceivedLine` for every socket it takes, in the order they came.
+//
+// **Every one ends in a carriage return, which is what tells it from a message.** `send` writes JSON
+// with no white space round it, so no value a program sends can be one. The first is read as the plain
+// line by a program that knows nothing of receipts, and the other two are written only to one that
+// has said it does.
+
+// What a parent that sends receipts answers a child that does.
+val ReceiptsLine: string = "{\"$slate\":\"receipts\"}"
+
+// What is written for each socket taken off the channel.
+val ReceivedLine: string = "{\"$slate\":\"received\"}"
+
+// The name a parent that sends receipts puts its own process id under, so that its child knows before
+// a line has come. **The id and not a flag, because an environment is inherited**: a program started by
+// one that knows nothing of receipts may still find the variable, set by whoever started that one.
+val ReceiptsVariable: string = "SLATE_CHANNEL_RECEIPTS"
+
+// The longest a program that has ended goes on waiting for receipts, in microseconds.
+private const LongestWait: long = 1000000
+
+// A socket sent and not yet receipted. `kept` is nothing where no second descriptor could be made, and
+// the place in the queue is taken all the same: receipts are matched by order.
+private struct Crossing
+    kept: Option[&Kept]
+    number: usize
+
+// What one end of a channel knows about receipts.
+struct Handover
+    // Whether the other end sends them and understands them.
+    speaks: bool
+
+    // Whether the parent has said so on the channel, which it does once.
+    told: bool
+
+    // Sockets sent before that was known, whose receipts answer no copy held here.
+    untold: usize
+
+    // Sockets taken before it was known, which are owed a receipt if the other end turns out to
+    // speak. One read can bring both a socket and the line ahead of it that says so.
+    unanswered: usize
+
+    private crossing: Buf[Crossing]
+    private sent: usize
+end Handover
+
+new_handover(speaks: bool) -> &Handover = Handover(speaks, false, 0, 0, buf(), 0)
+
+// Whether the program that started this one is known to send receipts before it has said anything.
+parent_sends_receipts(host: string) -> bool
+    if host != HostName then return false
+
+    env.get(ReceiptsVariable) match
+        Some(v) -> v == s"${libuv.parent_pid()}"
+        None -> false
+
+// Hold a second copy of what is about to be written, answering the number it is known by.
+keep_crossing(h: &Handover, passing: Passing) -> usize
+    if !h.speaks
+        h.untold += 1
+        return 0
+
+    val kept: Option[&Kept] = passing.keep() match
+        Ok(k) -> Some(k)
+        Err(_) -> None
+
+    h.sent += 1
+    h.crossing.push(Crossing(kept, h.sent))
+    h.sent
+end keep_crossing
+
+// Close the copy of a socket whose write failed, which no receipt will come for.
+drop_crossing(h: &Handover, number: usize)
+    for i in 0..<h.crossing.len()
+        if h.crossing[i].number == number
+            take_crossing(h, i)
+            return
+
+private take_crossing(h: &Handover, which: usize)
+    var rest: Buf[Crossing] = buf()
+
+    for i in 0..<h.crossing.len()
+        if i == which then close_kept(h.crossing[i]) else rest.push(h.crossing[i])
+
+    h.crossing = rest
+end take_crossing
+
+private close_kept(c: Crossing)
+    c.kept match
+        Some(k) -> k.close()
+        None -> ()
+
+// Close every copy still held, the channel having ended or the run being put back.
+drop_crossings(h: &Handover)
+    for i in 0..<h.crossing.len() do close_kept(h.crossing[i])
+
+    h.crossing = buf()
+
+// A socket has been taken off the channel, so the other end may close its copy.
+socket_taken(h: &Handover, p: Option[&Pipe])
+    if h.speaks then write_control(p, ReceivedLine) else h.unanswered += 1
+
+// The other end has said that it sends receipts.
+private now_speaks(h: &Handover, p: Option[&Pipe])
+    h.speaks = true
+
+    for i in 0..<h.unanswered do write_control(p, ReceivedLine)
+
+    h.unanswered = 0
+
+// A child's first line said that it sends receipts, so this end says the same.
+child_speaks(h: &Handover, p: Option[&Pipe])
+    write_control(p, ReceiptsLine)
+    now_speaks(h, p)
+
+// Whether a line that ended in a carriage return was one of the two above, and what it says done.
+control_line(h: &Handover, is_child: bool, text: string, p: Option[&Pipe]) -> bool
+    if !is_child && !h.told && text == ReceiptsLine
+        h.told = true
+        now_speaks(h, p)
+        return true
+
+    if !h.speaks || text != ReceivedLine then return false
+
+    if h.untold > 0
+        h.untold -= 1
+    else if h.crossing.len() > 0
+        take_crossing(h, 0)
+
+    true
+end control_line
+
+// Write one control line. Nothing waits on it: a peer that has gone is the channel ending.
+write_control(p: Option[&Pipe], text: string)
+    p match
+        Some(pipe) -> pipe.write((text + "\r\n").bytes)
+        None -> ()
+
+// How many sockets sent down one channel are owed a receipt.
+crossings(h: &Handover) -> usize = h.crossing.len()
+
+// Whether any socket this program sent is still owed a receipt.
+private receipts_owed() -> bool
+    val v = current()
+
+    for i in 0..<v.children.len()
+        if crossings(v.children[i].handover) > 0 then return true
+
+    for i in 0..<v.channels.len()
+        if crossings(v.channels[i].handover) > 0 then return true
+
+    false
+end receipts_owed
+
+// Wait for the receipts a program that has ended is still owed, its copies closing with the process.
+//
+// **Only `exit` and a fault leave any**: a program that reaches its end stays for as long as a channel
+// is open. **No code of the program's runs meanwhile** -- `silent` is what every callback asks first,
+// and a suspended call is resumed by nothing here. A peer that is alive and never reads its channel is
+// given up on at `LongestWait`.
+await_receipts()
+    if !receipts_owed() then return
+
+    val v = current()
+    val fault = v.loop_fault
+    val started = libuv.hrtime()
+
+    v.steps.silent = true
+
+    while receipts_owed()
+        val left = LongestWait - long((libuv.hrtime() - started) / 1000)
+
+        if left <= 0 then break
+
+        val mode: PassMode = Until(micros(left))
+
+        if !loop_events().pass(mode) then break
+
+    v.steps.silent = false
+    v.loop_fault = fault
+end await_receipts

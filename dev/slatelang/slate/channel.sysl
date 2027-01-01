@@ -57,6 +57,9 @@ struct Channel
     // slate gets.
     peer: string
 
+    // What is known of that program's receipts, and the sockets sent to it that are owed one.
+    handover: &Handover
+
     on_message: Value
 
     // The event slot that keeps the program alive while the channel is open. **A worker's whole job
@@ -113,6 +116,8 @@ val HostUnknown: string = "?"
 // exactly the same line and each recognises the other's by comparing text. It is swallowed rather
 // than delivered, and only ever where a child has not said anything yet -- so a program whose own
 // first message happens to look like this is only misread if it is also the first thing it sends.
+// **This back end ends its own in a carriage return**, which says that it sends receipts
+// (`handover.sysl`) and which every reader of the line takes off before comparing it.
 private hello_line(host: string) -> string = "{\"$slate\":\"" + host + "\"}"
 
 // Put this program's own end back to nothing, so that one program's channel cannot be seen by the
@@ -127,6 +132,8 @@ forget_channels()
             ch.pipe match
                 Some(p) -> p.close()
                 None -> ()
+
+        drop_crossings(ch.handover)
 
         ch.live = false
         ch.pipe = None
@@ -316,7 +323,8 @@ do_channel(args: Args, at: Span) -> Step
         Some(v) -> v
         None -> ""
 
-    current().channels.push(Channel(true, Some(p), true, buf(), buf(), parent_host, Null, keep))
+    current().channels.push(Channel(true, Some(p), true, buf(), buf(), parent_host,
+                                   new_handover(parent_sends_receipts(parent_host)), Null, keep))
     current().own_channel = Some(id)
 
     read_channel(p, (bytes) -> channel_bytes(id, bytes), (s, at) -> channel_socket(id, hold_socket(Unclaimed(s), Null), at),
@@ -325,14 +333,7 @@ do_channel(args: Args, at: Span) -> Step
     // **And this program says what IT is, first thing.** The parent cannot learn it any other way:
     // it started a command, and what that command turned out to be is only knowable from what it
     // says. The line is swallowed at the other end rather than delivered.
-    var hello: Buf[u8] = buf()
-    val greeting = hello_line(HostName) + "\n"
-
-    for i in 0..<greeting.bytes.len do hello.push(greeting.bytes[i])
-
-    // Issued here and left to go: a parent that has already gone is the channel ending, which the
-    // reader says, and nothing waits on the answer.
-    p.write(hello.view())
+    write_control(Some(p), hello_line(HostName))
 
     Ok(ChannelVal(id))
 end do_channel
@@ -381,6 +382,7 @@ private channel_socket(id: usize, v: Value, at: usize)
 
     ch.socks.push(Carried(v, ch.inbox.len() + at))
     cv.channels[id] = ch
+    socket_taken(ch.handover, ch.pipe)
 
 // The parent has gone, or closed its end.
 //
@@ -400,6 +402,7 @@ private channel_end(id: usize)
     ch.pipe = None
     ch.inbox = buf()
     drop_socks(ch.socks.view())
+    drop_crossings(ch.handover)
     ch.socks = buf()
     v.channels[id] = ch
     surrender(ch.keep)
@@ -458,7 +461,10 @@ private deliver_one(id: usize, is_child: bool, line: Buf[u8], sock: Value) -> bo
     // another platform is not a fault.
     var trimmed = line
 
-    if trimmed.len() > 0 && trimmed[trimmed.len() - 1] == 0x0du8
+    // A control line is never written without one, and a message `send` wrote never has one.
+    val returned = line.len() > 0 && line[line.len() - 1] == 0x0du8
+
+    if returned
         var shorter: Buf[u8] = buf()
 
         for i in 0..<(trimmed.len() - 1) do shorter.push(trimmed[i])
@@ -475,6 +481,12 @@ private deliver_one(id: usize, is_child: bool, line: Buf[u8], sock: Value) -> bo
             current().loop_fault = Some(failure(at, "a message on the channel is not text"))
             return false
 
+    if returned
+        val (h, p) = if is_child then (current().children[id].handover, current().children[id].channel)
+                     else (current().channels[id].handover, current().channels[id].pipe)
+
+        if control_line(h, is_child, text, p) then return carried_nothing(sock)
+
     // **The line a channel opens with says which host the child is on, and is swallowed.** Only a
     // child's first line is read this way -- once anything has been heard the question is settled,
     // and a program whose own messages look like this is misread only in its very first one.
@@ -489,6 +501,8 @@ private deliver_one(id: usize, is_child: bool, line: Buf[u8], sock: Value) -> bo
             c.peer = HostUnknown
 
         current().children[id] = c
+
+        if returned && c.peer == HostName then child_speaks(c.handover, c.channel)
 
         if c.peer != HostUnknown then return carried_nothing(sock)
 
@@ -621,17 +635,18 @@ private handles_refused(peer: string, is_child: bool) -> Option[string]
 
 // Write one message with a socket attached, and give this program's own copy of it up.
 //
-// **The copy is given up once the write has ended and not before**, because the descriptor is
+// **The socket is closed once the write has ended and not before**, because the descriptor is
 // duplicated when libuv reaches the `sendmsg` rather than when the write is queued -- closing it any
 // earlier sends the peer a socket that is already gone. It IS given up, though, and that is node's
 // rule too: what crossed is a duplicate, so leaving both open would have two programs reading one
-// connection and each seeing half of it.
+// connection and each seeing half of it. A second descriptor nothing uses is held until the other end
+// has the socket (`handover.sysl`).
 //
 // **A listener crosses as a listener and anything else as a connection**: a socket that arrived over
 // a channel and was never used is passed on as it came, a duplicate of whatever it was.
 // Not `private`: `child.send(value, socket)` writes through it.
 write_with_socket(p: Option[&Pipe], open: bool, bytes: Buf[u8], sock: Value,
-                          peer: string, is_child: bool, at: Span, why: string) -> Step
+                          peer: string, h: &Handover, is_child: bool, at: Span, why: string) -> Step
     val (id, gen) = sock match
         Socket(i, g) -> (usize(i), usize(g))
         other -> return fault(at, s"`send` passes on a socket, and this is ${other.type_name()}")
@@ -642,7 +657,7 @@ write_with_socket(p: Option[&Pipe], open: bool, bytes: Buf[u8], sock: Value,
 
     val s = socket_at(id, gen) match
         None -> return fault(at, "this socket is closed, and `send` needs an open one to pass on")
-        Some(h) -> h
+        Some(it) -> it
 
     if !open then return Ok(err_value(why))
 
@@ -655,14 +670,20 @@ write_with_socket(p: Option[&Pipe], open: bool, bytes: Buf[u8], sock: Value,
     p match
         None -> Ok(err_value(why))
         Some(pipe) ->
-            loop_events().spawn(passed_on(id, gen, run_stamp(), pipe.write_handle(bytes.view(), passing)))
+            val number = keep_crossing(h, passing)
+
+            loop_events().spawn(passed_on(id, gen, run_stamp(), h, number, pipe.write_handle(bytes.view(), passing)))
             Ok(ok_value(Null))
 
-// The write carrying a socket has ended, however it ended, so this program's copy goes.
-private async passed_on(id: usize, gen: usize, stamp: usize, t: Task[Result[unit, libuv.Error]])
-    _ = await t
+// The write carrying a socket has ended, however it ended, so this program's socket goes -- and the copy
+// held for a receipt with it, where the write failed and none is coming.
+private async passed_on(id: usize, gen: usize, stamp: usize, h: &Handover, number: usize,
+                        t: Task[Result[unit, libuv.Error]])
+    val ended = await t
 
     if !same_run(stamp) then return
+
+    if ended.is_err() then drop_crossing(h, number)
 
     close_socket(Socket(u32(id), u32(gen)), point(0)) match
         Err(_) -> ()
@@ -691,7 +712,7 @@ do_channel_send(args: Args, at: Span) -> Step
     val bytes = framed(args.at(1), at)?
 
     if args.len() == 3
-        return write_with_socket(ch.pipe, ch.open, bytes, args.at(2), ch.peer, false, at,
+        return write_with_socket(ch.pipe, ch.open, bytes, args.at(2), ch.peer, ch.handover, false, at,
                                  "this channel is closed")
 
     write_message(ch.pipe, ch.open, bytes, "this channel is closed")
