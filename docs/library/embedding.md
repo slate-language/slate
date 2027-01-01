@@ -637,7 +637,8 @@ static void library(slate_vm *vm, const uint8_t *from, size_t from_len,
   to decide.
 - **A module is loaded once in a handle's life and keeps its state**, whichever programs import it. A
   source that comes with a name the handle already has is not looked at. A program slate refuses leaves no
-  module behind it, so once you have put a source right it is asked for again.
+  module behind it, so once you have put a source right it is asked for again. A module that faults while
+  it loads is not run again: importing it fails on that handle from then on.
 - **A name belongs to one source.** A program's own name may be answered only with that program's text, as
   a file that has been run may be imported. Any other source under it fails the import, as do an empty
   name, one that starts `slate:`, and a name or a source that is not UTF-8.
