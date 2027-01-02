@@ -258,8 +258,8 @@ typedef slate_value (*slate_host_fn)(slate_vm *vm, slate_value *argv, size_t arg
 typedef void (*slate_output_fn)(const uint8_t *bytes, size_t len, uint8_t *user);
 ```
 
-`slate_register` binds `name` at the session's top level to a C function, so every later program on
-that handle — and no other — can call it like any function. It answers `0`, or `1` with `slate_error`
+`slate_register` binds `name` to a C function for every later program on that handle — and no other —
+which can call it like any function, as can each `.sl` file the program imports. It answers `0`, or `1` with `slate_error`
 set where `name` is not a name a program could write, or `f` is null.
 
 ```c
@@ -284,7 +284,13 @@ after which a program on `vm` may write `print(host_add(40, 2))`.
   releases the slot, so answer one you just made or one of the arguments. A handle already released
   faults in the calling program, with a sentence naming the host function.
 - **Registering a name again replaces it**, as Lua's `lua_register` does; a value a program already
-  took keeps calling the function it was.
+  took keeps calling the function it was. A name slate has is replaced the same way, `sleep` or
+  `setTimeout` among them, in programs and in the files they import. Slate's own modules go on using
+  slate's.
+- **A program or a file that binds the name itself means its own**, until the name is registered again:
+  that replaces what a program bound, and never what an imported file did.
+- **An actor has none of them.** What it calls by the name of one faults, or is slate's own function of
+  that name.
 - **It may call back into slate.** `slate_call` from inside a host function runs on the machine
   already running, so C → slate → C → slate works to any depth. `slate_eval` there is refused, a
   program being a whole run of its own, and so is `slate_pump`.
@@ -642,6 +648,8 @@ static void library(slate_vm *vm, const uint8_t *from, size_t from_len,
 - **A name belongs to one source.** A program's own name may be answered only with that program's text, as
   a file that has been run may be imported. Any other source under it fails the import, as do an empty
   name, one that starts `slate:`, and a name or a source that is not UTF-8.
+- **A module calls the functions you registered**, as the program does. In an actor it has none of them,
+  so an actor cannot start where a module its file needs calls one as it loads.
 - **A module is as restricted as the program**: `slate_allow` and `slate_deny` hold inside it, and a
   built-in module never reaches `f`. Modules that import each other in a circle are refused.
 - **`f` is called while `slate_eval` loads the program**, before a line of it runs. It may not run
@@ -804,7 +812,8 @@ script: there is no `wheel`
 script: argument 1 should be a number, and is text
 ```
 
-- `define(name, function)` lets every later program call the function. **An `Err` is a fault at the
+- `define(name, function)` lets every later program call the function, and the `.sl` files it imports.
+  Defining a name again replaces it, and so does defining one slate has, such as `sleep`. **An `Err` is a fault at the
   line of the call**, which the script may catch.
 - **A script may give a function any number of values of any kind.** `args.int(0)`, `args.text(1)` and
   their like answer an `Err` that says what was wrong, so `?` is all a function needs; `args.at(i)` is
